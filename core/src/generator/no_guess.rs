@@ -60,7 +60,13 @@ impl NoGuessLayoutGenerator {
         let mut stats = NoGuessGenStats::default();
         let mut rng = SmallRng::seed_from_u64(self.seed);
 
-        let initial_safe = first_move_zero_zone(config.size, self.first_move);
+        let initial_safe = first_move_safe_zone(config, self.first_move);
+        if initial_safe.is_empty() {
+            // Every cell is a mine: there is nothing to solve or to search for.
+            let layout = generate_constrained(config, &[], &[], self.first_move, &mut rng);
+            stats.elapsed_micros = start.elapsed().as_micros();
+            return (layout, stats);
+        }
         let mut stack: Vec<StackFrame> = vec![StackFrame {
             fixed_mines: Vec::new(),
             fixed_safe: initial_safe,
@@ -161,11 +167,29 @@ fn first_move_zero_zone(size: Coord2, first_move: Coord2) -> Vec<Coord2> {
     zone
 }
 
+/// The cells around the first move that are kept mine-free: the whole zero
+/// zone when the requested mines fit outside it, otherwise just the first cell,
+/// otherwise nothing. Shrinking the zone (as `RandomLayoutGenerator` does)
+/// keeps the requested mine count instead of silently dropping the mines that
+/// do not fit.
+fn first_move_safe_zone(config: GameConfig, first_move: Coord2) -> Vec<Coord2> {
+    let total_cells = usize::from(config.total_cells());
+    let mines = usize::from(config.mines);
+    let zone = first_move_zero_zone(config.size, first_move);
+    if mines + zone.len() <= total_cells {
+        zone
+    } else if mines < total_cells {
+        vec![first_move]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Generate a random layout respecting fixed constraints.
 ///
 /// - `fixed_mines`: cells that must be mines.
 /// - `fixed_safe`: cells that must not be mines (revealed cells).
-/// - first-move zero zone is also reserved (never a mine).
+/// - the first-move safe zone is also reserved (never a mine).
 fn generate_constrained(
     config: GameConfig,
     fixed_mines: &[Coord2],
@@ -188,8 +212,8 @@ fn generate_constrained(
         mine_mask[coord.to_nd_index()] = true;
     }
 
-    // Mark first-move zero zone as reserved (cleared after placement).
-    let zone = first_move_zero_zone(config.size, first_move);
+    // Mark the first-move safe zone as reserved (cleared after placement).
+    let zone = first_move_safe_zone(config, first_move);
     for &coord in &zone {
         mine_mask[coord.to_nd_index()] = true;
     }
@@ -331,5 +355,45 @@ fn collect_guess_required(engine: &PlayEngine) -> SimResult {
     SimResult::GuessRequired {
         accumulated_mines,
         revealed_cells,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn generate(size: Coord2, mines: CellCount, first_move: Coord2) -> MineLayout {
+        NoGuessLayoutGenerator::new(7, first_move)
+            .with_retries(2, 6)
+            .generate(GameConfig::new_unchecked(size, mines))
+    }
+
+    #[test]
+    fn mines_that_do_not_fit_outside_the_zero_zone_are_still_placed() {
+        // The zero zone of a corner click covers the whole 2x2 board.
+        let layout = generate((2, 2), 1, (0, 0));
+        assert_eq!(layout.mine_count(), 1);
+        assert!(!layout[(0, 0)]);
+
+        let layout = generate((3, 3), 8, (1, 1));
+        assert_eq!(layout.mine_count(), 8);
+        assert!(!layout[(1, 1)]);
+    }
+
+    #[test]
+    fn full_board_keeps_every_mine() {
+        let layout = generate((5, 5), 25, (2, 2));
+
+        assert_eq!(layout.mine_count(), 25);
+    }
+
+    #[test]
+    fn roomy_board_keeps_the_whole_zero_zone_clear() {
+        let layout = generate((6, 6), 8, (2, 2));
+
+        assert_eq!(layout.mine_count(), 8);
+        for coords in first_move_zero_zone((6, 6), (2, 2)) {
+            assert!(!layout[coords]);
+        }
     }
 }

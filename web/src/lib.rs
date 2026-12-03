@@ -53,9 +53,15 @@ pub fn run_app() {
         .hash()
         .unwrap_or_else(|_| "".to_string());
 
-    let args = Args::try_parse_from(location_hash.split(['#', '&'])).expect("Could not parse args");
-    let log_level = args.verbose.log_level().unwrap_or(log::Level::Info);
-    let _ = console_log::init_with_level(log_level);
+    // The fragment is arbitrary user/link input: fall back to defaults rather
+    // than refusing to start on something we do not recognize.
+    let args = Args::try_parse_from(location_hash.split(['#', '&'])).unwrap_or_else(|err| {
+        utils::console_error(&format!("Ignoring unrecognized URL fragment: {err}"));
+        Args::parse_from([""])
+    });
+    if let Some(log_level) = args.verbose.log_level() {
+        let _ = console_log::init_with_level(log_level);
+    }
 
     theme::Theme::init();
     settings::Settings::init();

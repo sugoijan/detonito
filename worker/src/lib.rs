@@ -1,13 +1,14 @@
 mod auth;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem;
 use std::time::Duration;
 
 use auth::{
     AuthError, SignedAuthClaims, auth_cookie_header, auth_token_from_authorization_header,
     auth_token_from_cookie_header, build_twitch_authorize_url, cleared_auth_cookie_header,
-    complete_twitch_callback, refreshed_auth_claims, refreshed_twitch_token_state,
+    cleared_oauth_nonce_cookie_header, complete_twitch_callback, oauth_nonce_cookie_header,
+    oauth_nonce_from_cookie_header, refreshed_auth_claims, refreshed_twitch_token_state,
     should_refresh_auth_token, sign_auth_token, verify_auth_token, verify_oauth_state,
 };
 use barbed::cloudflare_worker::{
@@ -20,6 +21,7 @@ use barbed::eventsub::{
 };
 use barbed::helix::{HttpMethod, PreparedRequest};
 use barbed::oauth::{TwitchAuthOutcome, TwitchTokenState, should_refresh_twitch_token};
+use barbed::signing::SigningError;
 use detonito_core::{
     AfkAction, AfkBoardSize as CoreAfkBoardSize, AfkCellState as CoreAfkCellState, AfkEngine,
     AfkLossReason as CoreAfkLossReason, AfkPreset, AfkRoundPhase as CoreAfkRoundPhase,
@@ -44,27 +46,54 @@ const AFK_SESSIONS: &str = "AFK_SESSIONS";
 
 // === Cloudflare Durable Object Storage Limits ===
 //
-// All state is persisted as a single JSON value under STATE_KEY.
-// Cloudflare DO storage enforces a hard 128 KiB (131072 byte) per-value limit.
+// All state is persisted as one JSON document under STATE_KEY.
+// Cloudflare DO storage enforces a hard 128 KiB (131072 byte) per-value
+// limit, which a busy channel's state exceeds (per-user stats alone can pass
+// it), so a document too large for one value is split across chunk keys; see
+// `persist_storage_json`.
 //
-// Every Vec field in PersistedAfkState / PersistedAfkSession MUST have a
-// MAX_* constant and be capped via drain(0..overflow) after every push.
-// When adding new Vec fields, calculate per-element JSON size and ensure
-// the combined worst-case stays under PERSISTED_STATE_SIZE_LIMIT.
+// Every Vec field in PersistedAfkState / PersistedAfkSession MUST still have
+// a MAX_* constant and be capped via drain(0..overflow) after every push, so
+// the document stays bounded (MAX_STATE_CHUNKS).
 const STATE_KEY: &str = "detonito:afk:state";
-const PERSISTED_STATE_SIZE_LIMIT: usize = 100 * 1024;
+/// Largest piece of the state JSON written under one key, in UTF-8 bytes.
+/// Deliberately well under the 128 KiB value limit: a string holding any
+/// non-Latin-1 character (CJK display names) may be stored as UTF-16, two
+/// bytes per code unit, and a UTF-8 chunk never has more code units than
+/// bytes, so a chunk costs at most twice this.
+const STATE_CHUNK_BYTES: usize = 48 * 1024;
+/// Far more than the capped fields can produce; exceeding it means an
+/// uncapped field crept in, and the write is refused.
+const MAX_STATE_CHUNKS: usize = 16;
+/// Value stored under the main key when the document lives in chunk keys.
+/// Cannot collide with inline state, which is a JSON object starting with `{`.
+const CHUNKED_STATE_MARKER: &str = "@chunked:";
 const MAX_ACTIVITY_ROWS: usize = 64;
 const MAX_PENALTIES: usize = 16;
 const MAX_EVENTSUB_IDS: usize = 64;
 const MAX_IGNORED_USERS: usize = 200;
 const MAX_TIMED_OUT_USERS: usize = 200;
 /// Entries beyond this cap are dropped (oldest first). This is safe because
-/// Twitch timeouts are short-lived and released again when rounds end; by the
-/// time this many entries accumulate across rounds, the oldest timeouts have
-/// already expired on Twitch's side. If the configured timeout durations are
-/// ever raised significantly, revisit this cap or add expiry-based eviction.
+/// Twitch timeouts are short-lived: by the time this many entries accumulate
+/// across rounds, the oldest have already expired on Twitch's side. Lapsed
+/// entries are also discarded at release time (see [`BotTimeout`]).
 const MAX_PENDING_UNTIMEOUTS: usize = 64;
 const MAX_STATS_USERS: usize = 256;
+
+/// A chatter the bot timed out, and when that timeout lapses on Twitch's side.
+///
+/// The expiry matters because Twitch's unban endpoint lifts *any* ban or
+/// timeout on the user: once ours has lapsed, calling it could only undo a
+/// ban a moderator placed afterwards.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct BotTimeout {
+    #[serde(flatten)]
+    identity: AfkIdentity,
+    /// Absent in state persisted before this field existed, which reads as
+    /// "already lapsed" and is dropped without calling Twitch.
+    #[serde(default)]
+    expires_at_ms: i64,
+}
 const MAX_RUN_DEAD_USERS: usize = 256;
 const DEFAULT_TIMEOUT_DURATION_SECS: u32 = 30;
 const TIMEOUT_DURATION_OPTIONS_SECS: [u32; 12] = [1, 5, 10, 15, 30, 45, 60, 90, 120, 180, 240, 300];
@@ -154,7 +183,7 @@ struct PersistedAfkSession {
     recent_penalties: Vec<AfkPenaltySnapshot>,
     /// Users successfully timed out this round. Capped at [`MAX_TIMED_OUT_USERS`].
     #[serde(default)]
-    timed_out_users: Vec<AfkIdentity>,
+    timed_out_users: Vec<BotTimeout>,
     /// Chronological game event log. Capped at [`MAX_ACTIVITY_ROWS`].
     activity: Vec<AfkActivityRow>,
     last_action: Option<AfkActivityRow>,
@@ -232,6 +261,13 @@ impl PersistedAfkSession {
         if self.flag_owner_user_ids.len() != self.board_cell_count() {
             self.flag_owner_user_ids = vec![None; self.board_cell_count()];
         }
+    }
+
+    fn round_has_ended(&self) -> bool {
+        matches!(
+            self.engine.phase(),
+            CoreAfkRoundPhase::Won | CoreAfkRoundPhase::TimedOut
+        )
     }
 
     fn restart_round(&mut self, timer_preferences: AfkTimerPreferences, now_ms: i64) {
@@ -400,6 +436,25 @@ impl PersistedAfkSession {
         if let Some(stats) = Self::stats_entry_mut(&mut self.run_stats, actor) {
             stats.death_rounds = stats.death_rounds.saturating_add(1);
         }
+    }
+
+    /// `AfkEngine::apply_action` settles the clock first, which can end the
+    /// round on the timer without applying the action. When that happened, run
+    /// the round-end bookkeeping the alarm tick would otherwise have done (the
+    /// tick only sees `TimedOut` afterwards and skips it) and return its
+    /// activity row.
+    fn note_timer_expiry_during_action(
+        &mut self,
+        before_phase: CoreAfkRoundPhase,
+        now_ms: i64,
+    ) -> Option<AfkActivityRow> {
+        if !matches!(before_phase, CoreAfkRoundPhase::Active)
+            || !matches!(self.engine.phase(), CoreAfkRoundPhase::TimedOut)
+        {
+            return None;
+        }
+        self.apply_round_transition(before_phase, None);
+        Some(self.push_activity("Round timed out", now_ms))
     }
 
     fn apply_round_transition(
@@ -736,7 +791,7 @@ struct PersistedAfkState {
     session: Option<PersistedAfkSession>,
     /// Users awaiting untimeout across rounds. Capped at [`MAX_PENDING_UNTIMEOUTS`].
     #[serde(default)]
-    pending_untimeouts: Vec<AfkIdentity>,
+    pending_untimeouts: Vec<BotTimeout>,
     /// EventSub message dedup buffer. Capped at [`MAX_EVENTSUB_IDS`].
     recent_eventsub_ids: Vec<String>,
     eventsub: PersistedEventSubState,
@@ -983,9 +1038,9 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         (Method::Get, "/healthz") => Response::ok("ok"),
         (Method::Get, "/auth/twitch/login") => handle_twitch_login(req, env).await,
         (Method::Get, "/auth/twitch/callback") => handle_twitch_callback(req, env).await,
-        (Method::Get, "/auth/logout") | (Method::Post, "/auth/logout") => {
-            handle_logout(req, env).await
-        }
+        // POST only: with a SameSite=Lax cookie, a GET route would let any
+        // link the streamer clicks end the session and drop the Twitch tokens.
+        (Method::Post, "/auth/logout") => handle_logout(req, env).await,
         (Method::Get, "/api/afk/status") => handle_afk_status(req, env).await,
         (Method::Post, "/api/afk/action") => handle_afk_action(req, env).await,
         (Method::Post, "/api/afk/board-size") => handle_afk_action(req, env).await,
@@ -1012,15 +1067,25 @@ async fn serve_assets(req: Request, env: &Env) -> Result<Response> {
 
 async fn handle_twitch_login(req: Request, env: Env) -> Result<Response> {
     let query: AuthLoginQuery = req.query().unwrap_or(AuthLoginQuery { return_to: None });
+    let public_url = public_base_url(&env, &req)?;
+    let nonce = random_nonce()?;
     let authorize_url = build_twitch_authorize_url(
         &configured_var(&env, "TWITCH_CLIENT_ID"),
-        &public_base_url(&env, &req)?,
+        &public_url,
         query.return_to.as_deref(),
+        &nonce,
         now_ms(),
         &auth_signing_secret(&env),
     )
     .map_err(error_from_display)?;
-    Response::redirect(authorize_url)
+    redirect_with_cookies(
+        authorize_url.as_str(),
+        &[oauth_nonce_cookie_header(
+            &nonce,
+            &configured_base_path(&env),
+            public_url.starts_with("https://"),
+        )],
+    )
 }
 
 async fn handle_twitch_callback(req: Request, env: Env) -> Result<Response> {
@@ -1048,9 +1113,13 @@ async fn handle_twitch_callback(req: Request, env: Env) -> Result<Response> {
         );
     };
     let signing_secret = auth_signing_secret(&env);
-    let state = match verify_oauth_state(&signing_secret, &state_token, now_ms()) {
+    let cookie_header = req.headers().get("Cookie")?;
+    let cookie_nonce = cookie_header
+        .as_deref()
+        .and_then(oauth_nonce_from_cookie_header);
+    let state = match verify_oauth_state(&signing_secret, &state_token, cookie_nonce, now_ms()) {
         Ok(state) => state,
-        Err(AuthError::Expired) => {
+        Err(AuthError::Expired | AuthError::Signing(SigningError::Expired)) => {
             return auth_callback_error_response(
                 &req,
                 &env,
@@ -1109,13 +1178,14 @@ async fn handle_twitch_callback(req: Request, env: Env) -> Result<Response> {
     let completed =
         complete_twitch_callback(&public_url, &signing_secret, state, identity, now_ms())
             .map_err(error_from_display)?;
-    redirect_with_cookie(
+    let cookie_path = configured_base_path(&env);
+    let secure = public_url.starts_with("https://");
+    redirect_with_cookies(
         completed.redirect_url.as_str(),
-        &auth_cookie_header(
-            &completed.auth_token,
-            &configured_base_path(&env),
-            public_url.starts_with("https://"),
-        ),
+        &[
+            auth_cookie_header(&completed.auth_token, &cookie_path, secure),
+            cleared_oauth_nonce_cookie_header(&cookie_path, secure),
+        ],
     )
 }
 
@@ -1127,21 +1197,14 @@ async fn handle_logout(req: Request, env: Env) -> Result<Response> {
             let _ = post_empty(&stub, "https://internal/internal/unlink").await;
         }
     }
-    if req.method() == Method::Get {
-        redirect_with_cookie(
-            &public_base_url(&env, &req)?,
+    Ok(ResponseBuilder::new()
+        .with_status(204)
+        .with_header(
+            "Set-Cookie",
             &cleared_auth_cookie_header(&cookie_path, secure),
-        )
-    } else {
-        Ok(ResponseBuilder::new()
-            .with_status(204)
-            .with_header(
-                "Set-Cookie",
-                &cleared_auth_cookie_header(&cookie_path, secure),
-            )?
-            .with_header("Cache-Control", "no-store")?
-            .empty())
-    }
+        )?
+        .with_header("Cache-Control", "no-store")?
+        .empty())
 }
 
 async fn handle_afk_status(req: Request, env: Env) -> Result<Response> {
@@ -1205,6 +1268,20 @@ pub struct AfkSessionDO {
     cache: RefCell<Option<PersistedAfkState>>,
     eventsub_runtime: RefCell<Option<EventSubRuntime>>,
     eventsub_connection_seq: RefCell<u64>,
+    /// Serialises the event handlers. Handlers follow load -> mutate -> persist
+    /// on a cloned snapshot and many await Twitch in between; the runtime only
+    /// blocks other events during storage operations, so without this a slow
+    /// handler would write its stale snapshot over a newer one (for example
+    /// resurrecting a session that was stopped while a ban request was in
+    /// flight).
+    ///
+    /// Never await a request to this same object while holding it: the nested
+    /// request would wait on the lock forever. Self-requests go through
+    /// `wait_until` tasks, which run outside any handler.
+    handler_lock: futures_util::lock::Mutex<()>,
+    /// Chunk keys the stored state currently occupies (0 when stored inline),
+    /// so a smaller write can remove the ones it no longer uses.
+    stored_state_chunks: Cell<usize>,
 }
 
 impl AfkSessionDO {
@@ -1214,11 +1291,17 @@ impl AfkSessionDO {
         }
         let storage = self.state.storage();
         let mut loaded = match load_storage_json::<PersistedAfkState>(&storage, STATE_KEY).await {
-            Ok(Some(loaded)) => loaded,
+            Ok(Some((loaded, chunks))) => {
+                self.stored_state_chunks.set(chunks);
+                loaded
+            }
             Ok(None) => PersistedAfkState::default(),
             Err(error) => {
                 log::warn!("resetting invalid AFK saved state: {error}");
-                let _ = storage.delete(STATE_KEY).await;
+                let mut keys = vec![STATE_KEY.to_string()];
+                keys.extend((0..MAX_STATE_CHUNKS).map(|index| state_chunk_key(STATE_KEY, index)));
+                let _ = storage.delete_multiple(keys).await;
+                self.stored_state_chunks.set(0);
                 PersistedAfkState::default()
             }
         };
@@ -1236,7 +1319,9 @@ impl AfkSessionDO {
 
     async fn persist(&self, next: &PersistedAfkState) -> Result<()> {
         let storage = self.state.storage();
-        persist_storage_json(&storage, STATE_KEY, next).await?;
+        let chunks =
+            persist_storage_json(&storage, STATE_KEY, next, self.stored_state_chunks.get()).await?;
+        self.stored_state_chunks.set(chunks);
         *self.cache.borrow_mut() = Some(next.clone());
         Ok(())
     }
@@ -1258,7 +1343,8 @@ impl AfkSessionDO {
             (None, None) => None,
         };
         if let Some(deadline_ms) = deadline {
-            let delay_ms = deadline_ms.saturating_sub(now) as u64;
+            // A deadline already behind us must fire now, not wrap to a huge delay.
+            let delay_ms = deadline_ms.saturating_sub(now).max(0) as u64;
             self.state
                 .storage()
                 .set_alarm(Duration::from_millis(delay_ms))
@@ -1437,7 +1523,9 @@ impl AfkSessionDO {
         let Some(subscription_id) = state.eventsub.subscription_id.clone() else {
             return Ok(());
         };
-        if let Some(access_token) = self.ensure_fresh_access_token(state, false).await? {
+        // Best effort: a failed token refresh must not abort session cleanup
+        // (stop / panic-reset / idle expiry), same as a failed delete below.
+        if let Ok(Some(access_token)) = self.ensure_fresh_access_token(state, false).await {
             let _ = delete_eventsub_subscription(
                 &configured_var(&self.env, "TWITCH_CLIENT_ID"),
                 &access_token,
@@ -1722,27 +1810,30 @@ impl AfkSessionDO {
     async fn release_round_timeouts(&self, state: &mut PersistedAfkState) -> Result<()> {
         let mut releasing = mem::take(&mut state.pending_untimeouts);
         if let Some(session) = state.session.as_mut() {
-            for identity in mem::take(&mut session.timed_out_users) {
+            for timeout in mem::take(&mut session.timed_out_users) {
                 if !releasing
                     .iter()
-                    .any(|known| known.user_id == identity.user_id)
+                    .any(|known| known.identity.user_id == timeout.identity.user_id)
                 {
-                    releasing.push(identity);
+                    releasing.push(timeout);
                 }
             }
         }
+        // Only lift timeouts that are still running; see `BotTimeout`.
+        let now = now_ms();
+        releasing.retain(|timeout| timeout.expires_at_ms > now);
         if releasing.is_empty() {
             return Ok(());
         }
 
         let mut still_pending = Vec::new();
-        for identity in releasing {
+        for timeout in releasing {
             let released = self
-                .request_untimeout(state, &identity.user_id)
+                .request_untimeout(state, &timeout.identity.user_id)
                 .await
                 .unwrap_or(false);
             if !released {
-                still_pending.push(identity);
+                still_pending.push(timeout);
             }
         }
         state.pending_untimeouts = still_pending;
@@ -1793,7 +1884,7 @@ impl AfkSessionDO {
                 .apply_action(parsed.action, now)
                 .map_err(error_from_display)?;
             if !outcome.changed {
-                return Ok(None);
+                return Ok(session.note_timer_expiry_during_action(before_phase, now));
             }
             session.record_open_stats(&actor, outcome.safe_reveals);
             if let Some(flag_mask_before) = flag_mask_before.as_deref() {
@@ -1873,17 +1964,20 @@ impl AfkSessionDO {
             }
         }
         if timeout_succeeded {
+            let expires_at_ms = now_ms() + i64::from(state.timeout_duration_secs) * 1_000;
             if let (Some(identity), Some(session)) = (timed_out_identity, state.session.as_mut()) {
-                if !session
+                // A repeat offender gets a fresh timeout on Twitch, so the
+                // newest expiry replaces any earlier entry.
+                session
                     .timed_out_users
-                    .iter()
-                    .any(|known| known.user_id == identity.user_id)
-                {
-                    session.timed_out_users.push(identity);
-                    if session.timed_out_users.len() > MAX_TIMED_OUT_USERS {
-                        let overflow = session.timed_out_users.len() - MAX_TIMED_OUT_USERS;
-                        session.timed_out_users.drain(0..overflow);
-                    }
+                    .retain(|known| known.identity.user_id != identity.user_id);
+                session.timed_out_users.push(BotTimeout {
+                    identity,
+                    expires_at_ms,
+                });
+                if session.timed_out_users.len() > MAX_TIMED_OUT_USERS {
+                    let overflow = session.timed_out_users.len() - MAX_TIMED_OUT_USERS;
+                    session.timed_out_users.drain(0..overflow);
                 }
             }
         }
@@ -1922,10 +2016,7 @@ impl AfkSessionDO {
                     self.persist(state).await?;
                     return Ok(false);
                 };
-                if !matches!(
-                    session.engine.phase(),
-                    CoreAfkRoundPhase::Won | CoreAfkRoundPhase::TimedOut
-                ) {
+                if session.engine.is_paused() || !session.round_has_ended() {
                     self.persist(state).await?;
                     return Ok(false);
                 }
@@ -2082,8 +2173,17 @@ impl AfkSessionDO {
             .apply_action(action, now)
             .map_err(error_from_display)?;
         if !outcome.changed {
+            let timed_out_row = session.note_timer_expiry_during_action(before_phase, now);
+            if timed_out_row.is_some() {
+                self.release_round_timeouts(state).await?;
+            }
             self.persist(state).await?;
-            return Ok(false);
+            let Some(row) = timed_out_row else {
+                return Ok(false);
+            };
+            self.broadcast_activity(&row);
+            self.broadcast_snapshot(state);
+            return Ok(true);
         }
         session.record_open_stats(&streamer, outcome.safe_reveals);
         if let Some(flag_mask_before) = flag_mask_before.as_deref() {
@@ -2599,10 +2699,49 @@ impl DurableObject for AfkSessionDO {
             cache: RefCell::new(None),
             eventsub_runtime: RefCell::new(None),
             eventsub_connection_seq: RefCell::new(0),
+            handler_lock: futures_util::lock::Mutex::new(()),
+            stored_state_chunks: Cell::new(0),
         }
     }
 
-    async fn fetch(&self, mut req: Request) -> Result<Response> {
+    async fn fetch(&self, req: Request) -> Result<Response> {
+        let _serialised = self.handler_lock.lock().await;
+        self.handle_fetch(req).await
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        let _serialised = self.handler_lock.lock().await;
+        self.tick().await?;
+        Response::ok("ok")
+    }
+
+    async fn websocket_message(
+        &self,
+        ws: WebSocket,
+        message: WebSocketIncomingMessage,
+    ) -> Result<()> {
+        let _serialised = self.handler_lock.lock().await;
+        self.handle_websocket_message(ws, message).await
+    }
+
+    async fn websocket_close(
+        &self,
+        ws: WebSocket,
+        _code: usize,
+        _reason: String,
+        _was_clean: bool,
+    ) -> Result<()> {
+        let _serialised = self.handler_lock.lock().await;
+        self.handle_websocket_close(ws).await
+    }
+
+    async fn websocket_error(&self, _ws: WebSocket, _error: Error) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl AfkSessionDO {
+    async fn handle_fetch(&self, mut req: Request) -> Result<Response> {
         let path = normalized_request_path(&req, &self.env);
         match (req.method(), path.as_str()) {
             (Method::Get, "/api/afk/status") => {
@@ -2748,16 +2887,24 @@ impl DurableObject for AfkSessionDO {
             }
             (Method::Post, "/api/afk/continue") => {
                 let mut state = self.load().await?;
-                self.release_round_timeouts(&mut state).await?;
-                let now = now_ms();
-                let timer_preferences = state.timer_preferences;
-                if let Some(session) = state.session.as_mut() {
-                    session.record_user_activity(now);
-                    session.restart_round(timer_preferences, now);
+                // Same guard as chat `!continue`: a late or repeated request
+                // must not wipe a round that is already being played.
+                if state
+                    .session
+                    .as_ref()
+                    .is_some_and(PersistedAfkSession::round_has_ended)
+                {
+                    self.release_round_timeouts(&mut state).await?;
+                    let now = now_ms();
+                    let timer_preferences = state.timer_preferences;
+                    if let Some(session) = state.session.as_mut() {
+                        session.record_user_activity(now);
+                        session.restart_round(timer_preferences, now);
+                    }
+                    self.persist(&state).await?;
+                    self.schedule_alarm(&state).await?;
+                    self.broadcast_snapshot(&state);
                 }
-                self.persist(&state).await?;
-                self.schedule_alarm(&state).await?;
-                self.broadcast_snapshot(&state);
                 self.prepare_status_state(&mut state).await?;
                 Response::from_json(&self.status_response(&state))
             }
@@ -2801,7 +2948,17 @@ impl DurableObject for AfkSessionDO {
             }
             (Method::Post, "/internal/eventsub/ensure") => {
                 let payload: EnsureEventSubRequest = read_json_or_default(&mut req).await?;
-                self.start_eventsub_connection(payload.force).await?;
+                // Nobody reads this response, so a failure has to land in the
+                // state: otherwise chat stays "connecting" forever and neither
+                // the reconnect button nor the client's auto-retry can re-arm it.
+                if let Err(error) = self.start_eventsub_connection(payload.force).await {
+                    let mut state = self.load().await?;
+                    self.set_eventsub_error(
+                        &mut state,
+                        format!("Failed to connect Twitch chat: {error}"),
+                    )
+                    .await?;
+                }
                 Response::ok("ok")
             }
             (Method::Post, "/internal/eventsub/message") => {
@@ -2820,12 +2977,7 @@ impl DurableObject for AfkSessionDO {
         }
     }
 
-    async fn alarm(&self) -> Result<Response> {
-        self.tick().await?;
-        Response::ok("ok")
-    }
-
-    async fn websocket_message(
+    async fn handle_websocket_message(
         &self,
         ws: WebSocket,
         message: WebSocketIncomingMessage,
@@ -2861,13 +3013,7 @@ impl DurableObject for AfkSessionDO {
         Ok(())
     }
 
-    async fn websocket_close(
-        &self,
-        ws: WebSocket,
-        _code: usize,
-        _reason: String,
-        _was_clean: bool,
-    ) -> Result<()> {
+    async fn handle_websocket_close(&self, ws: WebSocket) -> Result<()> {
         let mut state = self.load().await?;
         if !self.has_frontend_websockets_excluding(Some(&ws))
             && self.sync_frontend_presence(&mut state, false, now_ms())
@@ -2875,10 +3021,6 @@ impl DurableObject for AfkSessionDO {
             self.persist(&state).await?;
             self.schedule_alarm(&state).await?;
         }
-        Ok(())
-    }
-
-    async fn websocket_error(&self, _ws: WebSocket, _error: Error) -> Result<()> {
         Ok(())
     }
 }
@@ -3026,6 +3168,24 @@ fn random_seed() -> u64 {
 #[cfg(not(target_arch = "wasm32"))]
 fn random_seed() -> u64 {
     0x4b1d_f00d_cafe_babe
+}
+
+/// Unguessable per-login value from the runtime's CSPRNG (`Math.random` would
+/// not do: the nonce is what stops a forged OAuth callback).
+#[cfg(target_arch = "wasm32")]
+fn random_nonce() -> Result<String> {
+    let crypto = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("crypto"))?;
+    let random_uuid: js_sys::Function =
+        js_sys::Reflect::get(&crypto, &JsValue::from_str("randomUUID"))?.dyn_into()?;
+    random_uuid
+        .call0(&crypto)?
+        .as_string()
+        .ok_or_else(|| Error::RustError("crypto.randomUUID did not return a string".into()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn random_nonce() -> Result<String> {
+    Ok("test-nonce".to_string())
 }
 
 fn to_afk_identity(outcome: &TwitchAuthOutcome) -> AfkIdentity {
@@ -3318,13 +3478,18 @@ fn normalized_request_path(req: &Request, env: &Env) -> String {
     path_without_base_prefix(&req.path(), &configured_base_path(env)).to_string()
 }
 
-fn redirect_with_cookie(url: &str, cookie: &str) -> Result<Response> {
+fn redirect_with_cookies(url: &str, cookies: &[String]) -> Result<Response> {
     let _ = Url::parse(url)?;
+    let headers = Headers::new();
+    headers.set("Location", url)?;
+    headers.set("Cache-Control", "no-store")?;
+    // `append`, not `set`: each cookie needs its own Set-Cookie header.
+    for cookie in cookies {
+        headers.append("Set-Cookie", cookie)?;
+    }
     Ok(ResponseBuilder::new()
         .with_status(302)
-        .with_header("Location", url)?
-        .with_header("Set-Cookie", cookie)?
-        .with_header("Cache-Control", "no-store")?
+        .with_headers(headers)
         .empty())
 }
 
@@ -3337,12 +3502,14 @@ fn auth_callback_error_response(
     log::warn!("twitch callback failed: {code}: {detail}");
     let public_url = public_base_url(env, req)?;
     let redirect_url = auth_callback_error_redirect_url(&public_url, code)?;
-    redirect_with_cookie(
+    let cookie_path = configured_base_path(env);
+    let secure = public_url.starts_with("https://");
+    redirect_with_cookies(
         &redirect_url,
-        &cleared_auth_cookie_header(
-            &configured_base_path(env),
-            public_url.starts_with("https://"),
-        ),
+        &[
+            cleared_auth_cookie_header(&cookie_path, secure),
+            cleared_oauth_nonce_cookie_header(&cookie_path, secure),
+        ],
     )
 }
 
@@ -3553,39 +3720,123 @@ where
     serde_json::from_str(&body).map_err(error_from_display)
 }
 
-async fn load_storage_json<T>(storage: &Storage, key: &str) -> Result<Option<T>>
+/// Splits `json` into pieces of at most [`STATE_CHUNK_BYTES`], cutting only
+/// on character boundaries so every piece is valid UTF-8 on its own.
+fn split_state_json(json: &str) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut rest = json;
+    while rest.len() > STATE_CHUNK_BYTES {
+        let mut end = STATE_CHUNK_BYTES;
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (head, tail) = rest.split_at(end);
+        chunks.push(head);
+        rest = tail;
+    }
+    chunks.push(rest);
+    chunks
+}
+
+fn state_chunk_key(key: &str, index: usize) -> String {
+    format!("{key}:chunk:{index}")
+}
+
+fn chunked_state_marker(chunk_count: usize) -> String {
+    format!("{CHUNKED_STATE_MARKER}{chunk_count}")
+}
+
+/// The chunk count if `raw` is a chunk marker rather than inline state.
+fn parse_chunked_state_marker(raw: &str) -> Option<usize> {
+    raw.strip_prefix(CHUNKED_STATE_MARKER)?.parse().ok()
+}
+
+/// Reads a JSON document written by [`persist_storage_json`], along with the
+/// number of chunk keys it occupies (0 when stored inline).
+async fn load_storage_json<T>(storage: &Storage, key: &str) -> Result<Option<(T, usize)>>
 where
     T: DeserializeOwned,
 {
     match storage.get::<String>(key).await {
-        Ok(Some(raw)) => serde_json::from_str(&raw)
-            .map(Some)
-            .map_err(error_from_display),
-        Ok(None) => match storage.get::<T>(key).await {
-            Ok(value) => Ok(value),
-            Err(error) => Err(error_from_display(error)),
-        },
-        Err(_) => match storage.get::<T>(key).await {
-            Ok(value) => Ok(value),
+        Ok(Some(raw)) => {
+            let Some(chunk_count) = parse_chunked_state_marker(&raw) else {
+                return serde_json::from_str(&raw)
+                    .map(|value| Some((value, 0)))
+                    .map_err(error_from_display);
+            };
+            let mut json = String::new();
+            for index in 0..chunk_count {
+                let chunk = storage
+                    .get::<String>(&state_chunk_key(key, index))
+                    .await?
+                    .ok_or_else(|| {
+                        Error::RustError(format!("state chunk {index} of {chunk_count} is missing"))
+                    })?;
+                json.push_str(&chunk);
+            }
+            serde_json::from_str(&json)
+                .map(|value| Some((value, chunk_count)))
+                .map_err(error_from_display)
+        }
+        // Not a string: state written as a structured value by an old build.
+        Ok(None) | Err(_) => match storage.get::<T>(key).await {
+            Ok(value) => Ok(value.map(|value| (value, 0))),
             Err(error) => Err(error_from_display(error)),
         },
     }
 }
 
-async fn persist_storage_json<T>(storage: &Storage, key: &str, value: &T) -> Result<()>
+/// Writes `value` as JSON under `key`, spilling into chunk keys when it is too
+/// large for one storage value. `previous_chunks` is how many chunk keys the
+/// last write used; the return value is how many this one uses.
+async fn persist_storage_json<T>(
+    storage: &Storage,
+    key: &str,
+    value: &T,
+    previous_chunks: usize,
+) -> Result<usize>
 where
     T: Serialize,
 {
     let json = serde_json::to_string(value)?;
-    debug_assert!(
-        json.len() <= PERSISTED_STATE_SIZE_LIMIT,
-        "Serialized state for key '{key}' is {} bytes, exceeding the \
-         {PERSISTED_STATE_SIZE_LIMIT} byte safety threshold \
-         (Cloudflare DO limit is 128 KiB). Review unbounded Vec fields.",
-        json.len(),
-    );
-    storage.put(key, json).await?;
-    Ok(())
+    let chunks = split_state_json(&json);
+    let chunk_count = if chunks.len() == 1 { 0 } else { chunks.len() };
+    if chunk_count > MAX_STATE_CHUNKS {
+        return Err(Error::RustError(format!(
+            "serialized state for key '{key}' is {} bytes, more than {MAX_STATE_CHUNKS} chunks \
+             of {STATE_CHUNK_BYTES}; review unbounded Vec fields",
+            json.len(),
+        )));
+    }
+
+    if chunk_count == 0 {
+        storage.put(key, json).await?;
+    } else {
+        // A single multi-key put, so the marker and every chunk commit together.
+        let entries = js_sys::Object::new();
+        js_sys::Reflect::set(
+            &entries,
+            &JsValue::from_str(key),
+            &JsValue::from_str(&chunked_state_marker(chunk_count)),
+        )?;
+        for (index, chunk) in chunks.iter().enumerate() {
+            js_sys::Reflect::set(
+                &entries,
+                &JsValue::from_str(&state_chunk_key(key, index)),
+                &JsValue::from_str(chunk),
+            )?;
+        }
+        storage.put_multiple_raw(entries).await?;
+    }
+
+    if previous_chunks > chunk_count {
+        // Chunks past the new count are never read again; this is housekeeping.
+        let stale: Vec<String> = (chunk_count..previous_chunks)
+            .map(|index| state_chunk_key(key, index))
+            .collect();
+        let _ = storage.delete_multiple(stale).await;
+    }
+    Ok(chunk_count)
 }
 
 #[cfg(test)]
@@ -4379,7 +4630,7 @@ mod tests {
             timeout_enabled: false,
             timeout_duration_secs: 90,
             board_size: ProtocolAfkBoardSizePreference::Large,
-            pending_untimeouts: vec![test_identity(1)],
+            pending_untimeouts: vec![test_bot_timeout(1)],
             ..PersistedAfkState::default()
         };
 
@@ -4667,10 +4918,17 @@ mod tests {
         )
     }
 
+    fn test_bot_timeout(n: usize) -> BotTimeout {
+        BotTimeout {
+            identity: test_identity(n),
+            expires_at_ms: 1_700_000_000_000,
+        }
+    }
+
     fn worst_case_state() -> PersistedAfkState {
         let mut session = test_session();
         session.ignored_users = (0..MAX_IGNORED_USERS).map(test_identity).collect();
-        session.timed_out_users = (0..MAX_TIMED_OUT_USERS).map(test_identity).collect();
+        session.timed_out_users = (0..MAX_TIMED_OUT_USERS).map(test_bot_timeout).collect();
         session.run_dead_user_ids = (0..MAX_RUN_DEAD_USERS)
             .map(|i| format!("run-dead-user-{i:0>20}"))
             .collect();
@@ -4685,6 +4943,18 @@ mod tests {
         for i in 0..MAX_ACTIVITY_ROWS {
             session.push_activity(format!("user_{i} hit a mine at 1A"), 1000 * i as i64);
         }
+        let full_stats = |i| PersistedAfkUserStats {
+            chatter: test_identity(i),
+            opened_cells: u32::MAX,
+            correct_flags: u32::MAX,
+            incorrect_flags: u32::MAX,
+            correct_unflags: u32::MAX,
+            death_rounds: u16::MAX,
+        };
+        session.round_stats = (0..MAX_STATS_USERS).map(full_stats).collect();
+        session.run_stats = (0..MAX_STATS_USERS).map(full_stats).collect();
+        session.flag_owner_user_ids =
+            vec![Some("12345678901234567890".to_string()); session.board_cell_count()];
 
         PersistedAfkState {
             broadcaster: Some(test_identity(9999)),
@@ -4695,7 +4965,7 @@ mod tests {
             board_size: default_protocol_board_size(),
             auto_board_size: default_protocol_auto_board_size(),
             session: Some(session),
-            pending_untimeouts: (0..MAX_PENDING_UNTIMEOUTS).map(test_identity).collect(),
+            pending_untimeouts: (0..MAX_PENDING_UNTIMEOUTS).map(test_bot_timeout).collect(),
             recent_eventsub_ids: (0..MAX_EVENTSUB_IDS)
                 .map(|i| format!("eventsub-msg-id-{i:0>30}"))
                 .collect(),
@@ -4713,28 +4983,55 @@ mod tests {
     }
 
     #[test]
-    fn worst_case_state_fits_within_safety_threshold() {
+    fn worst_case_state_fits_within_chunk_budget() {
         let state = worst_case_state();
         let json = serde_json::to_string(&state).expect("state should serialize");
-        let size = json.len();
+        let chunks = split_state_json(&json);
+
+        // The whole point of chunking: this state does not fit one value.
+        assert!(json.len() > 128 * 1024);
         assert!(
-            size <= PERSISTED_STATE_SIZE_LIMIT,
-            "Worst-case serialized state is {size} bytes, exceeding the \
-             {PERSISTED_STATE_SIZE_LIMIT} byte safety threshold"
+            chunks.len() <= MAX_STATE_CHUNKS / 2,
+            "worst-case state needs {} chunks ({} bytes); keep at least 2x headroom \
+             under MAX_STATE_CHUNKS",
+            chunks.len(),
+            json.len(),
         );
     }
 
     #[test]
-    fn worst_case_state_fits_within_do_hard_limit() {
-        let state = worst_case_state();
-        let json = serde_json::to_string(&state).expect("state should serialize");
-        let hard_limit = 128 * 1024;
+    fn state_chunks_respect_size_and_char_boundaries() {
+        // Three-byte characters straddle every candidate cut point.
+        let json = "\u{65e5}\u{672c}\u{8a9e}".repeat(STATE_CHUNK_BYTES);
+
+        let chunks = split_state_json(&json);
+
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= STATE_CHUNK_BYTES));
+        // Stored as UTF-16 a chunk costs two bytes per code unit.
         assert!(
-            json.len() <= hard_limit,
-            "Worst-case serialized state is {} bytes, exceeding the \
-             Cloudflare DO hard limit of {hard_limit} bytes",
-            json.len(),
+            chunks
+                .iter()
+                .all(|chunk| chunk.encode_utf16().count() * 2 <= 128 * 1024)
         );
+        assert_eq!(chunks.concat(), json);
+    }
+
+    #[test]
+    fn small_state_is_stored_inline() {
+        let json = serde_json::to_string(&PersistedAfkState::default()).unwrap();
+
+        assert_eq!(split_state_json(&json), vec![json.as_str()]);
+        assert_eq!(parse_chunked_state_marker(&json), None);
+    }
+
+    #[test]
+    fn chunked_state_marker_round_trips() {
+        assert_eq!(
+            parse_chunked_state_marker(&chunked_state_marker(3)),
+            Some(3)
+        );
+        assert_eq!(parse_chunked_state_marker("@chunked:nope"), None);
     }
 
     #[test]
@@ -4763,17 +5060,51 @@ mod tests {
     }
 
     #[test]
+    fn bot_timeout_without_expiry_reads_as_lapsed() {
+        let legacy = serde_json::json!({
+            "user_id": "7",
+            "login": "user_7",
+            "display_name": "User7",
+        });
+
+        let timeout: BotTimeout = serde_json::from_value(legacy).expect("legacy entry parses");
+
+        assert_eq!(timeout.identity.user_id, "7");
+        assert_eq!(timeout.expires_at_ms, 0);
+    }
+
+    #[test]
+    fn timer_expiry_during_action_runs_round_end_bookkeeping() {
+        let mut session = test_session();
+        let lives_before = session.lives_remaining;
+        session
+            .engine
+            .force_timed_out(CoreAfkLossReason::Timer, 5_000);
+
+        let row = session.note_timer_expiry_during_action(CoreAfkRoundPhase::Active, 5_000);
+
+        assert!(row.is_some());
+        assert_eq!(session.lives_remaining, lives_before - 1);
+        assert!(
+            session
+                .note_timer_expiry_during_action(CoreAfkRoundPhase::TimedOut, 6_000)
+                .is_none()
+        );
+        assert_eq!(session.lives_remaining, lives_before - 1);
+    }
+
+    #[test]
     fn pending_untimeouts_cap_drains_oldest_entries() {
         let mut state = PersistedAfkState::default();
         for i in 0..MAX_PENDING_UNTIMEOUTS + 5 {
-            state.pending_untimeouts.push(test_identity(i));
+            state.pending_untimeouts.push(test_bot_timeout(i));
             if state.pending_untimeouts.len() > MAX_PENDING_UNTIMEOUTS {
                 let overflow = state.pending_untimeouts.len() - MAX_PENDING_UNTIMEOUTS;
                 state.pending_untimeouts.drain(0..overflow);
             }
         }
         assert_eq!(state.pending_untimeouts.len(), MAX_PENDING_UNTIMEOUTS);
-        assert_eq!(state.pending_untimeouts[0].user_id, "5");
+        assert_eq!(state.pending_untimeouts[0].identity.user_id, "5");
     }
 
     #[test]

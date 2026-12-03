@@ -562,6 +562,12 @@ impl AfkEngine {
     }
 
     pub fn apply_action(&mut self, action: AfkAction, now_ms: i64) -> Result<AfkActionOutcome> {
+        // The clock is frozen while paused, so the board is too: otherwise
+        // moves would earn time on a stopped timer, and `resume` would shift
+        // timestamps that were set during the pause.
+        if self.is_paused() {
+            return Ok(AfkActionOutcome::no_change());
+        }
         let _ = self.settle(now_ms);
         if !matches!(self.phase, AfkRoundPhase::Active) {
             return Ok(AfkActionOutcome::no_change());
@@ -878,7 +884,7 @@ impl AfkEngine {
 
     pub fn open_starting_cell(&mut self, coords: Coord2, now_ms: i64) -> Result<bool> {
         self.validate_coords(coords)?;
-        if !matches!(self.phase, AfkRoundPhase::Countdown) {
+        if self.is_paused() || !matches!(self.phase, AfkRoundPhase::Countdown) {
             return Ok(false);
         }
         self.ensure_layout(coords);
@@ -886,6 +892,14 @@ impl AfkEngine {
         self.phase = AfkRoundPhase::Active;
         self.countdown_ends_at_ms = now_ms;
         self.last_timer_tick_at_ms = now_ms;
+        // On a sparse board the opening flood fill can clear everything.
+        if self.is_won() {
+            self.phase = AfkRoundPhase::Won;
+            self.loss_reason = None;
+            self.pending_timeout_loss_reason = None;
+            self.auto_restart_at_ms =
+                now_ms + i64::from(self.preset.timer.win_continue_delay_secs) * 1_000;
+        }
         Ok(true)
     }
 
@@ -1015,6 +1029,46 @@ mod tests {
 
     fn label_at(engine: &AfkEngine, coords: Coord2) -> bool {
         engine.labeled_cells()[flat_index(engine.size(), coords)]
+    }
+
+    #[test]
+    fn paused_engine_ignores_actions() {
+        let mut engine = line_engine(4, &[3]);
+        let timer_before = engine.timer_remaining_secs();
+        engine.pause(now());
+
+        let outcome = engine
+            .apply_action(AfkAction::Reveal((0, 0)), now() + 60_000)
+            .expect("reveal should be accepted as a no-op");
+
+        assert!(!outcome.changed);
+        assert_eq!(engine.phase(), AfkRoundPhase::Active);
+        assert_eq!(engine.timer_remaining_secs(), timer_before);
+    }
+
+    #[test]
+    fn paused_countdown_does_not_open_starting_cell() {
+        let mut engine = AfkEngine::new(1, AfkPreset::v1(), now());
+        engine.pause(now());
+
+        assert!(!engine.open_starting_cell((0, 0), now() + 1_000).unwrap());
+        assert_eq!(engine.phase(), AfkRoundPhase::Countdown);
+    }
+
+    #[test]
+    fn opening_that_clears_the_board_wins_the_round() {
+        let preset = AfkPreset {
+            config: GameConfig::new_unchecked((5, 5), 1),
+            timer: AfkTimerProfile::v1(),
+        };
+        let layout = MineLayout::from_mine_coords((5, 5), &[(4, 4)]).unwrap();
+        let mut engine = AfkEngine::with_layout_for_tests(layout, preset, now());
+        engine.phase = AfkRoundPhase::Countdown;
+
+        assert!(engine.open_starting_cell((0, 0), now()).unwrap());
+
+        assert_eq!(engine.phase(), AfkRoundPhase::Won);
+        assert!(!engine.settle(now()).needs_restart);
     }
 
     #[test]

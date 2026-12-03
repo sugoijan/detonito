@@ -15,6 +15,21 @@ pub struct ComponentForced {
     pub forced_safe: Vec<CellVarId>,
     pub forced_mines: Vec<CellVarId>,
     pub sat_calls: u64,
+    /// The equations have no solution under the prior assignments (for example
+    /// a wrong flag trusted as a mine). The forced lists are empty: with no
+    /// models, every cell would otherwise look "forced".
+    pub contradiction: bool,
+}
+
+impl ComponentForced {
+    fn empty(sat_calls: u64, contradiction: bool) -> Self {
+        Self {
+            forced_safe: Vec::new(),
+            forced_mines: Vec::new(),
+            sat_calls,
+            contradiction,
+        }
+    }
 }
 
 /// A pre-built SAT solver for a connected component, with its CNF already encoded.
@@ -90,11 +105,7 @@ impl ComponentSolverHandle {
         prior_assignments: &[(CellVarId, bool)],
     ) -> Result<ComponentForced, SolverError> {
         if var_ids.is_empty() {
-            return Ok(ComponentForced {
-                forced_safe: Vec::new(),
-                forced_mines: Vec::new(),
-                sat_calls: 0,
-            });
+            return Ok(ComponentForced::empty(0, false));
         }
 
         let mut base_assumps: Vec<Lit> = prior_assignments
@@ -108,6 +119,10 @@ impl ComponentSolverHandle {
         let mut forced_safe = Vec::new();
         let mut forced_mines = Vec::new();
         let mut sat_calls: u64 = 0;
+        // Whether some query has shown the base assumptions to be satisfiable.
+        // Until then an UNSAT answer may only mean the component has no
+        // solution at all, in which case nothing is forced.
+        let mut base_known_sat = false;
 
         for &var_id in var_ids {
             let lit = Lit::positive(u32::from(var_id.0));
@@ -127,11 +142,31 @@ impl ComponentSolverHandle {
                 ));
             }
             if matches!(res, SolverResult::Unsat) {
+                if !base_known_sat {
+                    // "Cannot be a mine" only means "safe" if it can be safe.
+                    base_assumps.push(!lit);
+                    let confirm = self
+                        .solver
+                        .solve_assumps(&base_assumps)
+                        .map_err(|err| SolverError::Backend(err.to_string()))?;
+                    base_assumps.truncate(base_len);
+                    sat_calls += 1;
+                    match confirm {
+                        SolverResult::Sat => base_known_sat = true,
+                        SolverResult::Unsat => return Ok(ComponentForced::empty(sat_calls, true)),
+                        SolverResult::Interrupted => {
+                            return Err(SolverError::Backend(
+                                "solver interrupted during consistency check".to_string(),
+                            ));
+                        }
+                    }
+                }
                 forced_safe.push(var_id);
                 // Propagate this fact to all subsequent queries in this call.
                 base_assumps.push(!lit);
                 continue;
             }
+            base_known_sat = true;
 
             // Query 2: assume var_id = safe (negative literal). UNSAT → forced mine.
             base_assumps.push(!lit);
@@ -157,6 +192,7 @@ impl ComponentSolverHandle {
             forced_safe,
             forced_mines,
             sat_calls,
+            contradiction: false,
         })
     }
 }
@@ -177,11 +213,7 @@ pub fn find_forced_in_component(
     prior_assignments: &[(CellVarId, bool)],
 ) -> Result<ComponentForced, SolverError> {
     if var_ids.is_empty() {
-        return Ok(ComponentForced {
-            forced_safe: Vec::new(),
-            forced_mines: Vec::new(),
-            sat_calls: 0,
-        });
+        return Ok(ComponentForced::empty(0, false));
     }
 
     // Merge all variable IDs so the var_manager is sized correctly.

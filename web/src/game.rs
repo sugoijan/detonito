@@ -273,6 +273,7 @@ pub(crate) enum Msg {
     FacePromptSelected(FacePromptAction),
     NoGuessGenerated(no_guess_worker::NoGuessGenResponse),
     NoGuessGenerationTimeout(u64),
+    NoGuessWorkerFailed,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,6 +456,7 @@ pub(crate) struct GameView {
     generation_id: u64,
     is_generating_layout: bool,
     generation_timeout: Option<Timeout>,
+    cell_callback: Callback<CellMsg>,
     _timer_interval: Interval,
     _init_settings: GameInitArgs,
 }
@@ -554,9 +556,11 @@ impl GameView {
         }
 
         let link = ctx.link().clone();
-        self.no_guess_worker = no_guess_worker::spawn_bridge(move |response| {
-            link.send_message(Msg::NoGuessGenerated(response));
-        });
+        let failure_link = link.clone();
+        self.no_guess_worker = no_guess_worker::spawn_bridge(
+            move |response| link.send_message(Msg::NoGuessGenerated(response)),
+            move || failure_link.send_message(Msg::NoGuessWorkerFailed),
+        );
 
         self.no_guess_worker.is_some()
     }
@@ -633,6 +637,9 @@ impl GameView {
         self.pending_first_action = None;
         self.is_generating_layout = false;
         self.generation_timeout = None;
+        // The worker runs generation synchronously and cannot be interrupted,
+        // so drop it (terminating it); the next request spawns a fresh one.
+        self.no_guess_worker = None;
         true
     }
 
@@ -658,9 +665,7 @@ impl GameView {
         self.is_generating_layout = false;
         self.current_cell_state = None;
         self.generation_id = self.generation_id.wrapping_add(1);
-        if let Some(worker) = self.no_guess_worker.take() {
-            worker.terminate();
-        }
+        self.no_guess_worker = None;
         true
     }
 
@@ -785,7 +790,11 @@ impl GameView {
         let enable_flag_chord = self.settings.enable_flag_chord;
         let now = utc_now();
         let updated = {
-            let game = self.get_or_create_game(coords);
+            // Only a reveal may create the game: generating the layout here
+            // would anchor the first-move guarantee to the marked cell.
+            let Some(game) = self.game.as_mut() else {
+                return false;
+            };
 
             let updated = match game.cell_state_at(coords) {
                 Flagged if enable_question_mark => {
@@ -945,6 +954,7 @@ impl Component for GameView {
             generation_id: 0,
             is_generating_layout: false,
             generation_timeout: None,
+            cell_callback: ctx.link().callback(Msg::CellEvent),
             _timer_interval: GameView::create_timer(ctx),
             _init_settings: ctx.props().init.clone(),
         }
@@ -953,6 +963,9 @@ impl Component for GameView {
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
         use Msg::*;
 
+        // Timer ticks and pointer movement never touch the session; skip the
+        // (full-board) serialization to local storage for those.
+        let mut game_may_have_changed = !matches!(msg, UpdateTime | CellEvent(_));
         let updated = match msg {
             CellEvent(cell_msg) => {
                 if self.is_generating_layout || self.board_interaction_locked_by_prompt() {
@@ -962,39 +975,35 @@ impl Component for GameView {
                     let prompt_cleared = self.should_auto_dismiss_prompt_for_cell_event(cell_msg)
                         && self.clear_face_prompt();
                     let mut next_cell_state = self.current_cell_state;
+                    let mut released = false;
                     let board_updated = update_cell_pointer_state(
                         &mut next_cell_state,
                         cell_msg,
-                        |CellPointerState { pos, buttons }| match buttons {
-                            MouseButtons::LEFT => {
-                                log::debug!("reveal cell: {:?}", pos);
-                                if self.game.is_none()
-                                    && matches!(
-                                        self.settings.generator,
-                                        settings::Generator::NoGuess
-                                    )
-                                {
-                                    self.begin_no_guess_generation(ctx, pos)
-                                } else {
-                                    self.reveal_cell(pos)
+                        |CellPointerState { pos, buttons }| {
+                            released = true;
+                            match buttons {
+                                MouseButtons::LEFT => {
+                                    log::debug!("reveal cell: {:?}", pos);
+                                    if self.game.is_none()
+                                        && matches!(
+                                            self.settings.generator,
+                                            settings::Generator::NoGuess
+                                        )
+                                    {
+                                        self.begin_no_guess_generation(ctx, pos)
+                                    } else {
+                                        self.reveal_cell(pos)
+                                    }
                                 }
-                            }
-                            MouseButtons::RIGHT => {
-                                log::debug!("mark cell: {:?}", pos);
-                                if self.game.is_none()
-                                    && matches!(
-                                        self.settings.generator,
-                                        settings::Generator::NoGuess
-                                    )
-                                {
-                                    false
-                                } else {
+                                MouseButtons::RIGHT => {
+                                    log::debug!("mark cell: {:?}", pos);
                                     self.mark_cell(pos)
                                 }
+                                _ => true,
                             }
-                            _ => true,
                         },
                     );
+                    game_may_have_changed = released;
                     self.current_cell_state = next_cell_state;
                     prompt_cleared || board_updated
                 }
@@ -1031,9 +1040,20 @@ impl Component for GameView {
                     false
                 }
             }
+            NoGuessWorkerFailed => {
+                if self.is_generating_layout {
+                    self.fail_generation("No-guess worker failed; cancelled generation")
+                } else {
+                    // Drop the broken worker so the next request respawns it.
+                    self.no_guess_worker = None;
+                    false
+                }
+            }
         };
 
-        self.game.local_save();
+        if game_may_have_changed {
+            self.game.local_save();
+        }
         updated
     }
 
@@ -1108,7 +1128,7 @@ impl Component for GameView {
                                                 .as_ref()
                                                 .map_or(false, |game| !game.can_interact_at(pos));
                                             let pressed = loading_cell || self.is_pressed(pos, cell_state);
-                                            let callback = ctx.link().callback(Msg::CellEvent);
+                                            let callback = self.cell_callback.clone();
                                             html! {
                                                 <CellView
                                                     {x}
@@ -1140,8 +1160,10 @@ impl Component for GameView {
     }
 }
 
-pub(crate) fn has_saved_game() -> bool {
-    Option::<GameSession>::local_or_default().is_some()
+/// Whether local storage holds a game that can still be played. A finished
+/// board is not something to resume.
+pub(crate) fn has_resumable_game() -> bool {
+    Option::<GameSession>::local_or_default().is_some_and(|session| !session.engine.is_finished())
 }
 
 pub(crate) fn clear_saved_game() {
@@ -1171,6 +1193,7 @@ mod tests {
             generation_id: 0,
             is_generating_layout: false,
             generation_timeout: None,
+            cell_callback: Callback::noop(),
             _timer_interval: Interval::new(60_000, || {}),
             _init_settings: GameInitArgs { seed: None },
         }

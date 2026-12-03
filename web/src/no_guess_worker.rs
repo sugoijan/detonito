@@ -65,8 +65,12 @@ impl NoGuessWorkerBridge {
             }
         }
     }
+}
 
-    pub fn terminate(self) {
+impl Drop for NoGuessWorkerBridge {
+    fn drop(&mut self) {
+        // Stops any in-flight generation and keeps the worker from calling
+        // back into the closures that are dropped along with the bridge.
         self.worker.terminate();
     }
 }
@@ -127,10 +131,15 @@ pub(crate) fn register_worker() {
     onmessage.forget();
 }
 
-pub(crate) fn spawn_bridge<F>(mut callback: F) -> Option<NoGuessWorkerBridge>
+/// Spawns the worker. `callback` receives generation responses; `on_failure`
+/// fires when the worker fails to initialize or dies, after which the bridge
+/// is unusable and should be dropped.
+pub(crate) fn spawn_bridge<F, E>(mut callback: F, on_failure: E) -> Option<NoGuessWorkerBridge>
 where
     F: FnMut(NoGuessGenResponse) + 'static,
+    E: Fn() + 'static,
 {
+    let on_failure = Rc::new(on_failure);
     let worker_path = resolve_worker_path().and_then(|path| to_absolute_url(&path))?;
     let loader_path = create_loader_script_url(&worker_path)?;
     let options = WorkerOptions::new();
@@ -141,6 +150,7 @@ where
     let state = Rc::new(RefCell::new(BridgeState::Initializing(Vec::new())));
     let worker_for_messages = worker.clone();
     let state_for_messages = state.clone();
+    let on_init_failure = on_failure.clone();
 
     let onmessage = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
         let Some(payload) = event.data().as_string() else {
@@ -165,6 +175,7 @@ where
         if let Some(err) = payload.strip_prefix(WORKER_ERROR_PREFIX) {
             *state_for_messages.borrow_mut() = BridgeState::Failed;
             console_error(&format!("No-guess worker failed to initialize: {err}"));
+            on_init_failure();
             return;
         }
 
@@ -178,9 +189,11 @@ where
     worker.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
 
     let state_for_message_error = state.clone();
+    let on_message_failure = on_failure.clone();
     let onmessageerror = Closure::<dyn FnMut(JsValue)>::new(move |_event: JsValue| {
         *state_for_message_error.borrow_mut() = BridgeState::Failed;
         console_error("No-guess worker message channel error");
+        on_message_failure();
     });
     worker.set_onmessageerror(Some(onmessageerror.as_ref().unchecked_ref()));
 
@@ -191,6 +204,7 @@ where
             "No-guess worker runtime error: {}",
             js_value_to_string(&event)
         ));
+        on_failure();
     });
     worker.set_onerror(Some(onerror.as_ref().unchecked_ref()));
 

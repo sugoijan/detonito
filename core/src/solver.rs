@@ -143,6 +143,10 @@ pub struct StatefulSolver {
     certain_mines: alloc::collections::BTreeSet<CellVarId>,
     /// Cells proven safe in a previous `solve()` call. Injected similarly.
     certain_safe: alloc::collections::BTreeSet<CellVarId>,
+    /// Under `FlagSemantics::Strict`, the flags the previous call took on trust
+    /// as mines. Everything above was derived assuming them, so it is discarded
+    /// if one is withdrawn (see `forget_if_trusted_flags_withdrawn`).
+    trusted_flags: alloc::collections::BTreeSet<CellVarId>,
 }
 
 impl StatefulSolver {
@@ -153,7 +157,56 @@ impl StatefulSolver {
             cumulative_assignments: alloc::collections::BTreeMap::new(),
             certain_mines: alloc::collections::BTreeSet::new(),
             certain_safe: alloc::collections::BTreeSet::new(),
+            trusted_flags: alloc::collections::BTreeSet::new(),
         }
+    }
+
+    /// Under strict semantics a flag is taken as a mine without proof, and
+    /// earlier deductions (certain cells, cached solvers and their learned
+    /// assumptions) rest on it. If such a flag is gone, by unflagging or by
+    /// the cell having been revealed, that knowledge may be wrong, so start
+    /// over. A flag on a cell this solver proved to be a mine is not "trusted"
+    /// in that sense: removing it changes nothing.
+    fn forget_if_trusted_flags_withdrawn(&mut self, obs: &Observation) {
+        if !matches!(self.cfg.flag_semantics, FlagSemantics::Strict) {
+            return;
+        }
+        let current_flags: alloc::collections::BTreeSet<CellVarId> = obs
+            .flags
+            .indexed_iter()
+            .filter(|&(index, &flagged)| flagged && obs.revealed[index].is_none())
+            .map(|((x, y), _)| CellVarId::from_coords(obs.size, (x as Coord, y as Coord)))
+            .collect();
+        let withdrawn = self
+            .trusted_flags
+            .iter()
+            .any(|id| !current_flags.contains(id) && !self.certain_mines.contains(id));
+        if withdrawn {
+            self.component_cache.clear();
+            self.cumulative_assignments.clear();
+            self.certain_mines.clear();
+            self.certain_safe.clear();
+        }
+        self.trusted_flags = current_flags;
+    }
+
+    /// Adds deductions from earlier calls that the caller has not acted on yet
+    /// (safe cells still hidden, mines still unflagged). Without this, solving
+    /// the same position twice would report "guess required" the second time,
+    /// because known cells are stripped from the problem before solving.
+    fn extend_with_pending_certain(
+        &self,
+        obs: &Observation,
+        safe_ids: &mut Vec<CellVarId>,
+        mine_ids: &mut Vec<CellVarId>,
+    ) {
+        safe_ids.extend(self.certain_safe.iter().copied());
+        mine_ids.extend(
+            self.certain_mines
+                .iter()
+                .copied()
+                .filter(|id| !obs.flags[id.to_coords(obs.size).to_nd_index()]),
+        );
     }
 
     pub fn solve(
@@ -173,6 +226,8 @@ impl StatefulSolver {
             frontier_seed_clues: Vec::new(),
         };
 
+        self.forget_if_trusted_flags_withdrawn(obs);
+
         let build = build_constraints(obs, analysis_cfg);
 
         if !build.contradictions.is_empty() {
@@ -189,6 +244,18 @@ impl StatefulSolver {
                 .retain(|id| hidden_var_ids.binary_search(id).is_ok());
             self.certain_safe
                 .retain(|id| hidden_var_ids.binary_search(id).is_ok());
+        }
+
+        // A trusted flag on a cell already proven safe: the position has no
+        // consistent reading.
+        if matches!(self.cfg.flag_semantics, FlagSemantics::Strict)
+            && build
+                .problem
+                .variables
+                .iter()
+                .any(|var| var.flagged && self.certain_safe.contains(&var.id))
+        {
+            return Ok(contradiction_output(start.elapsed().as_micros()));
         }
 
         // Prune cache entries whose equation-ID key no longer matches any current
@@ -225,6 +292,7 @@ impl StatefulSolver {
             let mut forced_safe_ids = prop.forced_safe;
             let mut forced_mines_ids = prop.forced_mines;
 
+            self.extend_with_pending_certain(obs, &mut forced_safe_ids, &mut forced_mines_ids);
             forced_safe_ids.sort_unstable();
             forced_safe_ids.dedup();
             forced_mines_ids.sort_unstable();
@@ -331,11 +399,29 @@ impl StatefulSolver {
                         phase1_ids.sort_unstable();
                         let mut all_priors = phase1_priors;
 
-                        for (&var_id, &is_mine) in &self.cumulative_assignments {
-                            if cached.all_var_ids.binary_search(&var_id).is_ok()
-                                && unresolved_vars.binary_search(&var_id).is_err()
-                                && phase1_ids.binary_search(&var_id).is_err()
+                        // The cached CNF still has a variable for every cell
+                        // the component had when it was built. Pin the ones
+                        // that have since left it; a variable left free here
+                        // weakens the query and hides forced cells. The board
+                        // is the authority (a cell revealed by a guess or a
+                        // flood fill was never "resolved" by this solver),
+                        // then this solver's own earlier conclusions.
+                        let strict_flags = matches!(self.cfg.flag_semantics, FlagSemantics::Strict);
+                        for &var_id in &cached.all_var_ids {
+                            if unresolved_vars.binary_search(&var_id).is_ok()
+                                || phase1_ids.binary_search(&var_id).is_ok()
                             {
+                                continue;
+                            }
+                            let index = var_id.to_coords(board_size).to_nd_index();
+                            let known = if obs.revealed[index].is_some() {
+                                Some(false)
+                            } else if strict_flags && obs.flags[index] {
+                                Some(true)
+                            } else {
+                                self.cumulative_assignments.get(&var_id).copied()
+                            };
+                            if let Some(is_mine) = known {
                                 all_priors.push((var_id, is_mine));
                             }
                         }
@@ -357,6 +443,9 @@ impl StatefulSolver {
                         result
                     };
 
+                    if result.contradiction {
+                        return Ok(contradiction_output(start.elapsed().as_micros()));
+                    }
                     total_p2_sat_calls += result.sat_calls;
                     total_p2_forced_safe += result.forced_safe.len();
                     total_p2_forced_mines += result.forced_mines.len();
@@ -429,6 +518,9 @@ impl StatefulSolver {
                 // removed, targets decremented), so no explicit priors are required.
                 let result =
                     sat_check::find_forced_in_component(&all_eqs, &global_unresolved, &[])?;
+                if result.contradiction {
+                    return Ok(contradiction_output(start.elapsed().as_micros()));
+                }
                 p3_sat_calls = result.sat_calls;
                 p3_forced_safe = result.forced_safe.len();
                 p3_forced_mines = result.forced_mines.len();
@@ -473,6 +565,8 @@ impl StatefulSolver {
                 self.cumulative_assignments.insert(id, true);
             }
         }
+
+        self.extend_with_pending_certain(obs, &mut all_safe_ids, &mut all_mines_ids);
 
         // Deduplicate and convert CellVarId -> Coord2
         all_safe_ids.sort_unstable();
@@ -702,6 +796,124 @@ mod tests {
             out2.forced_mines.contains(&(3, 0)),
             "mine at (3,0) should be identified as forced_mine"
         );
+    }
+
+    fn observation(
+        size: Coord2,
+        mine_count: Option<CellCount>,
+        revealed: Vec<Option<u8>>,
+        flagged: &[Coord2],
+    ) -> Observation {
+        // Row-major input for readability; the arrays are indexed [x, y].
+        let (width, height) = (usize::from(size.0), usize::from(size.1));
+        let revealed = Array2::from_shape_fn([width, height], |(x, y)| revealed[y * width + x]);
+        let mut flags = Array2::from_elem([width, height], false);
+        for &coords in flagged {
+            flags[coords.to_nd_index()] = true;
+        }
+        Observation::new(size, mine_count, revealed, flags).unwrap()
+    }
+
+    #[test]
+    fn repeated_solve_keeps_reporting_unapplied_deductions() {
+        let mut solver = StatefulSolver::new(SolverConfig::default());
+        let obs = observation((5, 1), None, vec![Some(0), None, None, None, None], &[]);
+
+        let first = solver
+            .solve(&obs, SolveDepth::UntilGuessConclusion)
+            .unwrap();
+        let second = solver
+            .solve(&obs, SolveDepth::UntilGuessConclusion)
+            .unwrap();
+
+        assert_eq!(first.forced_safe, vec![(1, 0)]);
+        assert_eq!(second.forced_safe, first.forced_safe);
+        assert_eq!(second.guess_status, GuessStatus::ForcedMovesAvailable);
+    }
+
+    #[test]
+    fn flagged_proven_mines_are_not_reported_again() {
+        let mut solver = StatefulSolver::new(SolverConfig::default());
+        // [1, ?]: the only neighbour of the clue is a mine.
+        let unflagged = observation((2, 1), None, vec![Some(1), None], &[]);
+        let flagged = observation((2, 1), None, vec![Some(1), None], &[(1, 0)]);
+
+        let first = solver
+            .solve(&unflagged, SolveDepth::UntilGuessConclusion)
+            .unwrap();
+        let second = solver
+            .solve(&flagged, SolveDepth::UntilGuessConclusion)
+            .unwrap();
+
+        assert_eq!(first.forced_mines, vec![(1, 0)]);
+        assert!(second.forced_mines.is_empty());
+        assert_eq!(second.guess_status, GuessStatus::GuessRequired);
+    }
+
+    #[test]
+    fn withdrawing_a_wrong_flag_discards_what_was_derived_from_it() {
+        let mut solver = StatefulSolver::new(SolverConfig::default());
+        // [?, 1, ?] with the mine really at (2,0) and a wrong flag on (0,0).
+        let wrong_flag = observation((3, 1), None, vec![None, Some(1), None], &[(0, 0)]);
+        let no_flag = observation((3, 1), None, vec![None, Some(1), None], &[]);
+
+        let poisoned = solver
+            .solve(&wrong_flag, SolveDepth::UntilGuessConclusion)
+            .unwrap();
+        assert_eq!(poisoned.forced_safe, vec![(2, 0)]);
+
+        let after_unflag = solver
+            .solve(&no_flag, SolveDepth::UntilGuessConclusion)
+            .unwrap();
+
+        assert!(after_unflag.forced_safe.is_empty());
+        assert!(after_unflag.forced_mines.is_empty());
+        assert_eq!(after_unflag.guess_status, GuessStatus::GuessRequired);
+    }
+
+    #[test]
+    fn flag_on_a_proven_safe_cell_is_a_contradiction() {
+        let mut solver = StatefulSolver::new(SolverConfig::default());
+        let plain = observation((5, 1), None, vec![Some(0), None, None, None, None], &[]);
+        let flagged = observation(
+            (5, 1),
+            None,
+            vec![Some(0), None, None, None, None],
+            &[(1, 0)],
+        );
+
+        solver
+            .solve(&plain, SolveDepth::UntilGuessConclusion)
+            .unwrap();
+        let out = solver
+            .solve(&flagged, SolveDepth::UntilGuessConclusion)
+            .unwrap();
+
+        assert_eq!(out.guess_status, GuessStatus::Contradiction);
+    }
+
+    #[test]
+    fn component_without_models_is_a_contradiction_not_forced_moves() {
+        // x0 + x1 = 1, x1 + x2 = 1, x0 + x2 = 1 has no 0/1 solution, though
+        // each equation is fine on its own.
+        let ids = [CellVarId(0), CellVarId(1), CellVarId(2)];
+        let equation = |clue: Coord2, a: usize, b: usize| ConstraintEquation {
+            id: EquationId::LocalClue(clue),
+            variable_ids: [ids[a], ids[b]].into_iter().collect(),
+            target_mines: 1,
+        };
+        let equations = [
+            equation((0, 0), 0, 1),
+            equation((1, 0), 1, 2),
+            equation((2, 0), 0, 2),
+        ];
+        let equation_refs: Vec<&ConstraintEquation> = equations.iter().collect();
+
+        let result = sat_check::find_forced_in_component(&equation_refs, &ids, &[]).unwrap();
+
+        assert!(result.contradiction);
+        assert!(result.forced_safe.is_empty());
+        assert!(result.forced_mines.is_empty());
     }
 
     #[test]

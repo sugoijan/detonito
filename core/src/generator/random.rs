@@ -35,7 +35,9 @@ impl LayoutGenerator for RandomLayoutGenerator {
             }
             return MineLayout {
                 mine_mask: Array2::from_elem(config.size.to_nd_index(), true),
-                mine_count: config.mines,
+                // The actual count, not the request: `safe_cell_count` and
+                // friends subtract it from the cell count.
+                mine_count: total_cells,
             };
         }
 
@@ -61,11 +63,16 @@ impl LayoutGenerator for RandomLayoutGenerator {
                 total_cells - 1
             }
             FirstMoveZero => {
+                // Count the cells actually reserved: the zone is smaller than
+                // 3x3 when the first move is on an edge or corner, and assuming
+                // 9 would leave the last free cells unable to receive a mine.
                 mine_mask[self.first_move.to_nd_index()] = true;
+                let mut reserved_cells: CellCount = 1;
                 for coord in mine_mask.iter_neighbors(self.first_move) {
                     mine_mask[coord.to_nd_index()] = true;
+                    reserved_cells += 1;
                 }
-                total_cells - 9
+                total_cells - reserved_cells
             }
         };
         let mut placed_mines = 0;
@@ -120,5 +127,29 @@ impl LayoutGenerator for RandomLayoutGenerator {
             mine_mask,
             mine_count,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_start_at_corner_can_place_mines_in_every_free_cell() {
+        let config = GameConfig::new((4, 4), 7);
+        let mut last_cell_mined = false;
+
+        for seed in 0..50 {
+            let layout = RandomLayoutGenerator::new(seed, (0, 0), FirstMovePolicy::FirstMoveZero)
+                .generate(config);
+
+            assert_eq!(layout.mine_count(), 7);
+            for coords in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                assert!(!layout[coords], "zero-start zone must stay mine-free");
+            }
+            last_cell_mined |= layout[(3, 3)];
+        }
+
+        assert!(last_cell_mined);
     }
 }

@@ -202,7 +202,10 @@ impl PlayEngine {
 
         match (cell_state, has_mine) {
             (EngineCell::Hidden, true) => {
-                self.triggered_mine = Some(coords);
+                // A chord can hit several mines; the first one is the trigger.
+                if !self.state.is_finished() {
+                    self.triggered_mine = Some(coords);
+                }
                 self.end_game(false);
                 RevealOutcome::HitMine
             }
@@ -371,6 +374,25 @@ mod tests {
         assert_eq!(outcome, RevealOutcome::Won);
         assert_eq!(engine.cell_at((1, 0)), EngineCell::Revealed(2));
         assert_eq!(engine.cell_at((1, 2)), EngineCell::Revealed(2));
+    }
+
+    #[test]
+    fn chord_reveal_hitting_two_mines_keeps_first_as_triggered() {
+        let mines = [(0, 0), (2, 0)];
+        let mut engine = PlayEngine::new(layout((3, 3), &mines));
+
+        engine.reveal((1, 1)).unwrap();
+        engine.toggle_flag((0, 2)).unwrap();
+        engine.toggle_flag((2, 2)).unwrap();
+        let first_mine = engine
+            .mine_layout_iter_neighbors((1, 1))
+            .find(|coords| mines.contains(coords));
+
+        let outcome = engine.chord_reveal((1, 1)).unwrap();
+
+        assert_eq!(outcome, RevealOutcome::HitMine);
+        assert_eq!(engine.state(), EngineState::Lost);
+        assert_eq!(engine.triggered_mine(), first_mine);
     }
 
     #[test]

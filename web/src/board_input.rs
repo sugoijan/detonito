@@ -76,11 +76,9 @@ where
             .is_some_and(|previous_state| on_release(previous_state)),
         CellMsg::Update(cell_state) => match current_state.replace(cell_state) {
             None => true,
-            Some(previous_state) => {
-                (previous_state.pos != cell_state.pos)
-                    && ((previous_state.buttons & MouseButtons::LEFT)
-                        != (cell_state.buttons & MouseButtons::LEFT))
-            }
+            // e.g. a second button pressed on the same cell: the pressed
+            // highlight depends on the exact button set, so repaint.
+            Some(previous_state) => previous_state != cell_state,
         },
     }
 }
@@ -130,6 +128,25 @@ mod tests {
             })
         );
         assert_eq!(current_state, None);
+    }
+
+    #[test]
+    fn second_button_on_same_cell_requests_repaint() {
+        let mut current_state = Some(CellPointerState {
+            pos: (1_u8, 2_u8),
+            buttons: MouseButtons::LEFT,
+        });
+        let both = CellMsg::Update(CellPointerState {
+            pos: (1_u8, 2_u8),
+            buttons: MouseButtons::LEFT | MouseButtons::RIGHT,
+        });
+
+        assert!(update_cell_pointer_state(&mut current_state, both, |_| {
+            false
+        }));
+        assert!(!update_cell_pointer_state(&mut current_state, both, |_| {
+            false
+        }));
     }
 
     #[test]

@@ -332,6 +332,9 @@ pub(crate) fn MenuNumberField(props: &MenuNumberFieldProps) -> Html {
     let input_ref = use_node_ref();
     let is_editing = use_state_eq(|| false);
     let draft = use_state_eq(|| props.value.to_string());
+    // Set by Enter/Escape, which blur the input themselves: the resulting blur
+    // event must not commit the draft a second time (or at all, for Escape).
+    let skip_blur_commit = use_mut_ref(|| false);
 
     let commit = {
         let draft = draft.clone();
@@ -354,8 +357,10 @@ pub(crate) fn MenuNumberField(props: &MenuNumberFieldProps) -> Html {
         let draft = draft.clone();
         let input_ref = input_ref.clone();
         let is_editing = is_editing.clone();
+        let skip_blur_commit = skip_blur_commit.clone();
         let value = props.value;
         Callback::from(move |_event: FocusEvent| {
+            *skip_blur_commit.borrow_mut() = false;
             is_editing.set(true);
             draft.set(value.to_string());
             if let Some(input) = input_ref.cast::<HtmlInputElement>() {
@@ -374,29 +379,37 @@ pub(crate) fn MenuNumberField(props: &MenuNumberFieldProps) -> Html {
 
     let onblur = {
         let commit = commit.clone();
-        Callback::from(move |_event: FocusEvent| commit())
+        let cancel = cancel.clone();
+        let skip_blur_commit = skip_blur_commit.clone();
+        Callback::from(move |_event: FocusEvent| {
+            if skip_blur_commit.replace(false) {
+                cancel();
+            } else {
+                commit();
+            }
+        })
     };
 
     let onkeydown = {
         let commit = commit.clone();
         let cancel = cancel.clone();
         let input_ref = input_ref.clone();
-        Callback::from(move |event: KeyboardEvent| match event.key().as_str() {
-            "Enter" => {
-                event.prevent_default();
+        let skip_blur_commit = skip_blur_commit.clone();
+        Callback::from(move |event: KeyboardEvent| {
+            let key = event.key();
+            if !matches!(key.as_str(), "Enter" | "Escape") {
+                return;
+            }
+            event.prevent_default();
+            if key == "Enter" {
                 commit();
-                if let Some(input) = input_ref.cast::<HtmlInputElement>() {
-                    let _ = input.blur();
-                }
-            }
-            "Escape" => {
-                event.prevent_default();
+            } else {
                 cancel();
-                if let Some(input) = input_ref.cast::<HtmlInputElement>() {
-                    let _ = input.blur();
-                }
             }
-            _ => {}
+            if let Some(input) = input_ref.cast::<HtmlInputElement>() {
+                *skip_blur_commit.borrow_mut() = true;
+                let _ = input.blur();
+            }
         })
     };
 

@@ -3,7 +3,7 @@ use std::rc::Rc;
 use yew::prelude::*;
 
 use crate::afk::AfkView;
-use crate::game::{GameInitArgs, GameView, clear_saved_game, has_saved_game};
+use crate::game::{GameInitArgs, GameView, clear_saved_game, has_resumable_game};
 use crate::menu::{
     menu_header_row, menu_nav_enter_button, menu_section_gap, menu_title_row, menu_wide_detail_row,
 };
@@ -63,12 +63,10 @@ pub(crate) fn AppShell(props: &AppShellProps) -> Html {
     let initial_afk_start_after_connect = initial_route.afk_start_after_connect;
     let screen = use_state_eq(move || initial_screen);
     let menu_return_target = use_state_eq(|| None::<ShellScreen>);
-    let normal_can_resume = use_state_eq(|| {
-        matches!(
-            initial_screen,
-            ShellScreen::Classic | ShellScreen::NormalMenu
-        ) || has_saved_game()
-    });
+    // Recomputed from the saved session every time the normal menu opens, so
+    // "Resume" (and the restart confirmation for settings) is only offered
+    // when there is an unfinished game to go back to.
+    let normal_can_resume = use_state_eq(has_resumable_game);
     let afk_auth_error = use_state_eq(move || initial_afk_err);
     let afk_start_after_connect = use_state_eq(move || initial_afk_start_after_connect);
 
@@ -95,7 +93,7 @@ pub(crate) fn AppShell(props: &AppShellProps) -> Html {
         let navigate_to = navigate_to.clone();
         let normal_can_resume = normal_can_resume.clone();
         Callback::from(move |_| {
-            normal_can_resume.set(true);
+            normal_can_resume.set(has_resumable_game());
             navigate_to(ShellScreen::NormalMenu);
         })
     };
@@ -109,18 +107,14 @@ pub(crate) fn AppShell(props: &AppShellProps) -> Html {
         let navigate_to = navigate_to.clone();
         let normal_can_resume = normal_can_resume.clone();
         Callback::from(move |_| {
-            normal_can_resume.set(*normal_can_resume || has_saved_game());
+            normal_can_resume.set(has_resumable_game());
             navigate_to(ShellScreen::NormalMenu);
         })
     };
 
     let resume_normal_mode = {
         let navigate_to = navigate_to.clone();
-        let normal_can_resume = normal_can_resume.clone();
-        Callback::from(move |_: MouseEvent| {
-            normal_can_resume.set(true);
-            navigate_to(ShellScreen::Classic);
-        })
+        Callback::from(move |_: MouseEvent| navigate_to(ShellScreen::Classic))
     };
 
     let start_new_normal_game = {
@@ -128,7 +122,7 @@ pub(crate) fn AppShell(props: &AppShellProps) -> Html {
         let normal_can_resume = normal_can_resume.clone();
         Callback::from(move |_: MouseEvent| {
             clear_saved_game();
-            normal_can_resume.set(true);
+            normal_can_resume.set(false);
             navigate_to(ShellScreen::Classic);
         })
     };

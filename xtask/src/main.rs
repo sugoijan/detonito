@@ -324,12 +324,6 @@ const GLYPH_SPECS: &[GlyphSpec] = &[
         chars: "012345678",
         view_box: (4.0, 5.0),
     },
-    GlyphSpec {
-        id: "ui",
-        source: "IosevkaCustom-Condensed.ttf",
-        chars: "0123456789×",
-        view_box: (5.0, 9.0),
-    },
 ];
 
 fn main() -> Result<()> {
@@ -342,19 +336,13 @@ fn main() -> Result<()> {
         Commands::Ports => print_ports(&root),
         Commands::Web => {
             regen_seo(&paths)?;
-            spawn_web(&root, false)?
-                .wait()
-                .map(|_| ())
-                .context("failed to wait for trunk")
+            wait_for_success(spawn_web(&root, false)?, "trunk")
         }
         Commands::WorkerDev => {
             ensure_dev_vars(&root)?;
             prepare_worker_runtime(&root, BuildProfile::Dev)?;
-            let (mut worker, _) = spawn_worker_process(&root)?;
-            worker
-                .wait()
-                .map(|_| ())
-                .context("failed to wait for wrangler")
+            let (worker, _) = spawn_worker_process(&root)?;
+            wait_for_success(worker, "wrangler")
         }
         Commands::StageAssets(args) => stage_worker_assets(
             &root,
@@ -370,13 +358,12 @@ fn main() -> Result<()> {
         }
         Commands::WorkerPrepareDeploy => prepare_worker_deploy(&root, BuildProfile::Release),
         Commands::WorkerDeploy => {
-            stage_worker_assets(&root, BuildProfile::Release)?;
+            // The release wrangler config has no [build] step, so the worker
+            // must be built here or a stale build/ would be deployed.
+            prepare_worker_deploy(&root, BuildProfile::Release)?;
             run_wrangler(&root, "deploy", BuildProfile::Release)
         }
-        Commands::Caddy => spawn_caddy(&root)?
-            .wait()
-            .map(|_| ())
-            .context("failed to wait for caddy"),
+        Commands::Caddy => wait_for_success(spawn_caddy(&root)?, "caddy"),
         Commands::SyncOpenmoji(args) => sync_openmoji(
             &paths,
             args.openmoji_dir
@@ -671,18 +658,39 @@ fn dev(root: &Path) -> Result<()> {
         "[xtask] Use the Caddy front door for manual QA. The raw Trunk and Wrangler ports are internal-only."
     );
 
-    let (worker, worker_ready) = spawn_worker_process(root)?;
-    let web = spawn_web(root, true)?;
-    wait_for_worker_ready(worker_ready)?;
-    let caddy = spawn_caddy(root)?;
-
-    let mut children = vec![("worker", worker), ("web", web), ("caddy", caddy)];
-    let code = wait_first_exit(&mut children);
+    // Children are tracked as they start so a failure part-way through the
+    // startup sequence still tears down the ones already running.
+    let mut children = Vec::new();
+    let started = start_dev_stack(root, &mut children);
+    let code = match &started {
+        Ok(()) => wait_first_exit(&mut children),
+        Err(_) => 1,
+    };
     kill_all(&mut children);
     for (_, child) in &mut children {
         let _ = child.wait();
     }
+    started?;
     std::process::exit(code);
+}
+
+fn start_dev_stack(root: &Path, children: &mut Vec<(&str, Child)>) -> Result<()> {
+    let (worker, worker_ready) = spawn_worker_process(root)?;
+    children.push(("worker", worker));
+    children.push(("web", spawn_web(root, true)?));
+    wait_for_worker_ready(worker_ready)?;
+    children.push(("caddy", spawn_caddy(root)?));
+    Ok(())
+}
+
+fn wait_for_success(mut child: Child, name: &str) -> Result<()> {
+    let status = child
+        .wait()
+        .with_context(|| format!("failed to wait for {name}"))?;
+    if !status.success() {
+        bail!("{name} exited with {status}");
+    }
+    Ok(())
 }
 
 fn print_ports(root: &Path) -> Result<()> {
@@ -952,9 +960,20 @@ fn spawn_web(root: &Path, afk_enabled: bool) -> Result<Child> {
 }
 
 fn wait_for_worker_ready(rx: mpsc::Receiver<()>) -> Result<()> {
-    rx.recv_timeout(Duration::from_secs(30))
-        .map_err(|_| anyhow::anyhow!("timed out waiting for worker to become ready"))
+    // `wrangler dev` compiles the worker before it reports ready, so this has
+    // to cover a cold cargo build.
+    rx.recv_timeout(WORKER_READY_TIMEOUT)
+        .map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => {
+                anyhow::anyhow!("timed out waiting for worker to become ready")
+            }
+            mpsc::RecvTimeoutError::Disconnected => {
+                anyhow::anyhow!("worker exited before becoming ready")
+            }
+        })
 }
+
+const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(600);
 
 fn relay_process_output<R>(stream: R, ready_tx: mpsc::Sender<()>)
 where
@@ -1150,10 +1169,12 @@ fn write_worker_headers(root: &Path, base_path: &str) -> Result<()> {
     let css_route = scoped_route(base_path, "*.css");
     let js_route = scoped_route(base_path, "*.js");
     let wasm_route = scoped_route(base_path, "*.wasm");
-    let svg_route = scoped_route(base_path, "*.svg");
+    // No `*.svg` rule: the only SVG served is the unhashed favicon, and
+    // Cloudflare merges Cache-Control from every matching rule, so an
+    // immutable wildcard would contradict the favicon's revalidate rule.
 
     let content = format!(
-        "{root_route}\n  Cache-Control: public, max-age=0, must-revalidate\n\n{index_route}\n  Cache-Control: public, max-age=0, must-revalidate\n\n{sitemap_route}\n  Cache-Control: public, max-age=0, must-revalidate\n\n{favicon_route}\n  Cache-Control: public, max-age=0, must-revalidate\n\n{social_card_route}\n  Cache-Control: public, max-age=0, must-revalidate\n\n{css_route}\n  Cache-Control: public, max-age=31536000, immutable\n\n{js_route}\n  Cache-Control: public, max-age=31536000, immutable\n\n{wasm_route}\n  Cache-Control: public, max-age=31536000, immutable\n\n{svg_route}\n  Cache-Control: public, max-age=31536000, immutable\n"
+        "{root_route}\n  Cache-Control: public, max-age=0, must-revalidate\n\n{index_route}\n  Cache-Control: public, max-age=0, must-revalidate\n\n{sitemap_route}\n  Cache-Control: public, max-age=0, must-revalidate\n\n{favicon_route}\n  Cache-Control: public, max-age=0, must-revalidate\n\n{social_card_route}\n  Cache-Control: public, max-age=0, must-revalidate\n\n{css_route}\n  Cache-Control: public, max-age=31536000, immutable\n\n{js_route}\n  Cache-Control: public, max-age=31536000, immutable\n\n{wasm_route}\n  Cache-Control: public, max-age=31536000, immutable\n"
     );
     fs::write(assets_root.join("_headers"), content)
         .with_context(|| format!("failed to write {}", assets_root.join("_headers").display()))
@@ -1705,10 +1726,9 @@ fn write_normalized_openmoji_node(
     let mut attrs = raw_attrs;
     attrs.extend(style_attrs);
 
-    if let Some(layer_name) = layer_name.as_deref() {
-        append_class(&mut attrs, "dtn-openmoji-layer");
-        append_class(&mut attrs, &format!("dtn-openmoji-layer-{layer_name}"));
-    }
+    // The layer only decides the default paint below. It is not stamped on
+    // the output as a class: nothing styles by layer, and on every shape of
+    // every icon it was a sizeable share of the sprite shipped in the bundle.
 
     if let Some(fill) = fill {
         rewrite_paint(&mut attrs, icon_name, "fill", &fill)?;
@@ -1893,7 +1913,7 @@ fn parse_svg_transform(value: &str) -> Result<AffineTransform> {
 }
 
 fn parse_rotate_transform(args: &[f64]) -> Result<AffineTransform> {
-    if !(1..=3).contains(&args.len()) {
+    if !matches!(args.len(), 1 | 3) {
         bail!("rotate transform requires 1 or 3 values, got {:?}", args);
     }
     let angle = args[0].to_radians();
@@ -2288,8 +2308,10 @@ fn copy_svg_element(writer: &mut XmlWriter, node: Node<'_, '_>) {
         if child.is_element() {
             copy_svg_element(writer, child);
         } else if child.is_text() {
+            // Skip the indentation between elements of the pretty-printed
+            // fragments; the writer adds its own.
             if let Some(text) = child.text() {
-                if !text.is_empty() {
+                if !text.trim().is_empty() {
                     writer.write_text(text);
                 }
             }

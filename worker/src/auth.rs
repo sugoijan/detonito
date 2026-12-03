@@ -11,9 +11,12 @@ use crate::{join_base_path, normalize_base_path};
 const OAUTH_STATE_TTL_MS: i64 = 10 * 60 * 1_000;
 const AUTH_TOKEN_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 const AUTH_TOKEN_TTL_SECS: i64 = AUTH_TOKEN_TTL_MS / 1_000;
-const TOKEN_REFRESH_SKEW_MS: i64 = 5 * 60 * 1_000;
+const OAUTH_STATE_TTL_SECS: i64 = OAUTH_STATE_TTL_MS / 1_000;
 
 pub const AUTH_COOKIE_NAME: &str = "detonito_auth";
+/// Carries the login nonce that ties an OAuth `state` to the browser that
+/// started the flow.
+pub const OAUTH_NONCE_COOKIE_NAME: &str = "detonito_oauth_nonce";
 pub const TWITCH_SCOPES: &[&str] = &[
     "chat:read",
     "user:read:chat",
@@ -28,6 +31,8 @@ pub enum AuthError {
     MissingPublicUrl,
     #[error("signed auth payload is expired")]
     Expired,
+    #[error("oauth state was not issued to this browser")]
+    StateMismatch,
     #[error(transparent)]
     Signing(#[from] SigningError),
     #[error("failed to parse url: {0}")]
@@ -37,6 +42,12 @@ pub enum AuthError {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthState {
     pub return_to: Option<String>,
+    /// Must match the nonce cookie set when the login started. Without it a
+    /// validly signed callback URL would be accepted from any browser, letting
+    /// an attacker log a victim into the attacker's account. Being a required
+    /// field, it also keeps other signed payloads (auth tokens) from parsing
+    /// as an OAuth state.
+    pub nonce: String,
     pub issued_at_ms: i64,
     pub expires_at_ms: i64,
 }
@@ -65,6 +76,7 @@ pub fn build_twitch_authorize_url(
     client_id: &str,
     public_url: &str,
     return_to: Option<&str>,
+    nonce: &str,
     now_ms: i64,
     signing_secret: &str,
 ) -> Result<Url, AuthError> {
@@ -77,6 +89,7 @@ pub fn build_twitch_authorize_url(
 
     let state = OAuthState {
         return_to: sanitized_return_to_path(return_to),
+        nonce: nonce.to_string(),
         issued_at_ms: now_ms,
         expires_at_ms: now_ms + OAUTH_STATE_TTL_MS,
     };
@@ -93,12 +106,19 @@ pub fn build_twitch_authorize_url(
         .map_err(AuthError::from)
 }
 
+/// Verifies the signed `state` and that it belongs to this browser:
+/// `cookie_nonce` is the value of the [`OAUTH_NONCE_COOKIE_NAME`] cookie.
 pub fn verify_oauth_state(
     signing_secret: &str,
     token: &str,
+    cookie_nonce: Option<&str>,
     now_ms: i64,
 ) -> Result<OAuthState, AuthError> {
-    barbed::oauth::verify_oauth_state(signing_secret, token, now_ms).map_err(AuthError::from)
+    let state: OAuthState = barbed::oauth::verify_oauth_state(signing_secret, token, now_ms)?;
+    if state.nonce.is_empty() || cookie_nonce != Some(state.nonce.as_str()) {
+        return Err(AuthError::StateMismatch);
+    }
+    Ok(state)
 }
 
 pub fn sign_auth_token(
@@ -120,8 +140,12 @@ pub fn verify_auth_token(
     Ok(claims)
 }
 
+/// Refresh once the token is past half its lifetime. An AFK streamer makes
+/// very few HTTP requests, so waiting for the last minutes before expiry would
+/// almost never see one and the session would lapse mid-stream.
 pub fn should_refresh_auth_token(claims: &SignedAuthClaims, now_ms: i64) -> bool {
-    now_ms >= claims.expires_at_ms - TOKEN_REFRESH_SKEW_MS
+    let lifetime_ms = claims.expires_at_ms.saturating_sub(claims.issued_at_ms);
+    now_ms >= claims.issued_at_ms.saturating_add(lifetime_ms / 2)
 }
 
 pub fn refreshed_auth_claims(claims: &SignedAuthClaims, now_ms: i64) -> SignedAuthClaims {
@@ -173,15 +197,39 @@ pub fn auth_token_from_authorization_header(value: &str) -> Option<&str> {
 }
 
 pub fn auth_token_from_cookie_header(value: &str) -> Option<&str> {
-    value.split(';').find_map(|part| {
+    cookie_value(value, AUTH_COOKIE_NAME)
+}
+
+pub fn oauth_nonce_from_cookie_header(value: &str) -> Option<&str> {
+    cookie_value(value, OAUTH_NONCE_COOKIE_NAME)
+}
+
+fn cookie_value<'a>(header: &'a str, cookie_name: &str) -> Option<&'a str> {
+    header.split(';').find_map(|part| {
         let trimmed = part.trim();
         let (name, cookie_value) = trimmed.split_once('=')?;
-        if name == AUTH_COOKIE_NAME && !cookie_value.is_empty() {
+        if name == cookie_name && !cookie_value.is_empty() {
             Some(cookie_value)
         } else {
             None
         }
     })
+}
+
+/// `SameSite=Lax` so the cookie comes back on the top-level redirect from
+/// Twitch to the callback.
+pub fn oauth_nonce_cookie_header(nonce: &str, cookie_path: &str, secure: bool) -> String {
+    format!(
+        "{OAUTH_NONCE_COOKIE_NAME}={nonce}; Path={cookie_path}; Max-Age={OAUTH_STATE_TTL_SECS}; HttpOnly; SameSite=Lax{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+pub fn cleared_oauth_nonce_cookie_header(cookie_path: &str, secure: bool) -> String {
+    format!(
+        "{OAUTH_NONCE_COOKIE_NAME}=; Path={cookie_path}; Max-Age=0; HttpOnly; SameSite=Lax{}",
+        if secure { "; Secure" } else { "" }
+    )
 }
 
 pub fn auth_cookie_header(token: &str, cookie_path: &str, secure: bool) -> String {
@@ -347,6 +395,58 @@ mod tests {
                 linked_at_ms: 20,
             }
         );
+    }
+
+    fn state_token_from(authorize_url: &Url) -> String {
+        authorize_url
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .map(|(_, value)| value.into_owned())
+            .expect("authorize url should carry a state")
+    }
+
+    #[test]
+    fn oauth_state_is_bound_to_the_nonce_cookie() {
+        let authorize_url = build_twitch_authorize_url(
+            "client-id",
+            "https://example.test/detonito",
+            Some("/?view=afk"),
+            "nonce-a",
+            1_000,
+            SECRET,
+        )
+        .expect("authorize url should build");
+        let token = state_token_from(&authorize_url);
+
+        let state = verify_oauth_state(SECRET, &token, Some("nonce-a"), 2_000)
+            .expect("state should verify in the browser that started the login");
+        assert_eq!(state.return_to.as_deref(), Some("/?view=afk"));
+
+        for cookie_nonce in [None, Some("nonce-b"), Some("")] {
+            assert!(matches!(
+                verify_oauth_state(SECRET, &token, cookie_nonce, 2_000),
+                Err(AuthError::StateMismatch)
+            ));
+        }
+    }
+
+    #[test]
+    fn auth_token_is_not_accepted_as_oauth_state() {
+        let claims = SignedAuthClaims {
+            identity: AfkIdentity::new("1", "tester", "Tester"),
+            issued_at_ms: 10,
+            expires_at_ms: 20,
+        };
+        let token = sign_auth_token(SECRET, &claims).expect("token should sign");
+
+        assert!(verify_oauth_state(SECRET, &token, Some("nonce"), 15).is_err());
+    }
+
+    #[test]
+    fn oauth_nonce_cookie_round_trips() {
+        let header = oauth_nonce_cookie_header("nonce-a", "/detonito", true);
+        assert_eq!(oauth_nonce_from_cookie_header(&header), Some("nonce-a"));
+        assert_eq!(auth_token_from_cookie_header(&header), None);
     }
 
     #[test]

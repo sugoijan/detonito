@@ -147,6 +147,8 @@ enum AfkRoundReportScope {
 }
 
 const AFK_FACE_NOTIFICATION_MS: u32 = 5_000;
+/// How long a stepped setting must sit still before it is sent to the server.
+const AFK_SETTING_POST_DELAY_MS: u32 = 300;
 const AFK_OUT_FOR_ROUND_NOTIFICATION_MS: u32 = 10_000;
 const AFK_IDLE_SLEEPING_THRESHOLD_MS: i64 = 3 * 60 * 1_000;
 const AFK_IDLE_PROMPT_THRESHOLD_MS: i64 = 10 * 60 * 1_000;
@@ -240,6 +242,50 @@ fn initial_afk_screen(restore_view_state: bool) -> AfkScreen {
     } else {
         AfkScreen::Menu
     }
+}
+
+/// Delay before re-fetching the status after a failed request: 3s, doubling
+/// up to 24s.
+fn status_retry_delay_ms(attempt: u32) -> u32 {
+    3_000 << attempt.min(3)
+}
+
+/// Sends the latest value of a stepped setting once the control has been
+/// quiet for [`AFK_SETTING_POST_DELAY_MS`]. A held stepper fires many times a
+/// second; the caller updates the displayed status right away and only the
+/// value the user settles on reaches the server. `generation` identifies the
+/// newest change to this setting: superseded timers send nothing, and a
+/// response that a newer change has overtaken is dropped.
+///
+/// The timer is deliberately detached rather than stored: a change made just
+/// before leaving the screen must still be sent.
+fn schedule_setting_post<F, Fut>(
+    generation: &Rc<Cell<u64>>,
+    status: UseStateHandle<LoadState<AfkStatusResponse>>,
+    send: F,
+) where
+    F: FnOnce() -> Fut + 'static,
+    Fut: std::future::Future<Output = Result<AfkStatusResponse, String>> + 'static,
+{
+    let scheduled = generation.get().wrapping_add(1);
+    generation.set(scheduled);
+    let generation = generation.clone();
+    Timeout::new(AFK_SETTING_POST_DELAY_MS, move || {
+        if generation.get() != scheduled {
+            return;
+        }
+        spawn_local(async move {
+            let result = send().await;
+            if generation.get() != scheduled {
+                return;
+            }
+            match result {
+                Ok(response) => status.set(LoadState::Ready(response)),
+                Err(error) => status.set(LoadState::Error(error)),
+            }
+        });
+    })
+    .forget();
 }
 
 fn resolve_board_screen(
@@ -1837,7 +1883,7 @@ fn afk_cell_content(
         AfkCellSnapshot::Revealed(count) => html! {
             <Glyph
                 set={GlyphSet::Cell}
-                ch={char::from_digit(count.into(), 10).expect("Cell numbers fit in a single digit")}
+                ch={char::from_digit(count.into(), 10).unwrap_or('?')}
                 class={classes!("cell-glyph")}
             />
         },
@@ -1987,7 +2033,12 @@ fn render_afk_board(
                     <tr>
                         {
                             for (0..width).map(|x| {
-                                let cell = session.board.cells[y * width + x];
+                                let cell = session
+                                    .board
+                                    .cells
+                                    .get(y * width + x)
+                                    .copied()
+                                    .unwrap_or(AfkCellSnapshot::Hidden);
                                 render_afk_cell(
                                     session,
                                     (x, y),
@@ -2037,6 +2088,9 @@ pub(crate) fn AfkView(props: &AfkViewProps) -> Html {
     let idle_refresh_tick = use_state_eq(|| 0_u64);
     let idle_refresh_timeout = use_mut_ref(|| None::<Timeout>);
     let last_error = use_state_eq(|| None::<String>);
+    let status_retry_attempt = use_state_eq(|| 0_u32);
+    let timer_preferences_post_generation = use_memo((), |_| Cell::new(0_u64));
+    let timeout_duration_post_generation = use_memo((), |_| Cell::new(0_u64));
     let current_cell_state = use_state_eq(|| None::<AfkCellPointerState>);
     let held_cell_preview = use_state_eq(|| None::<AfkHeldCellPreview>);
     let start_transition_in_progress = use_state_eq(|| false);
@@ -2133,12 +2187,23 @@ pub(crate) fn AfkView(props: &AfkViewProps) -> Html {
     }
 
     {
+        // Push the local variant when a session appears or the local choice
+        // changes. Deliberately not keyed on the session's own variant: the
+        // server broadcasts every change, so reacting to those would make two
+        // clients with different local variants overwrite each other forever.
         let status_handle = status.clone();
+        let has_session = matches!(
+            &*status,
+            LoadState::Ready(AfkStatusResponse {
+                session: Some(_),
+                ..
+            })
+        );
         use_effect_with(
-            ((*status_handle).clone(), local_hazard_variant),
-            move |(status_snapshot, hazard_variant)| {
+            (has_session, local_hazard_variant),
+            move |(_, hazard_variant)| {
                 let variant_mismatch = matches!(
-                    status_snapshot,
+                    &*status_handle,
                     LoadState::Ready(AfkStatusResponse {
                         session: Some(session),
                         ..
@@ -2150,7 +2215,10 @@ pub(crate) fn AfkView(props: &AfkViewProps) -> Html {
                     spawn_local(async move {
                         match post_hazard_variant_status(hazard_variant).await {
                             Ok(response) => status_handle.set(LoadState::Ready(response)),
-                            Err(error) => status_handle.set(LoadState::Error(error)),
+                            // Cosmetic sync only: not worth discarding the status.
+                            Err(error) => crate::utils::console_error(&format!(
+                                "Failed to sync hazard variant: {error}"
+                            )),
                         }
                     });
                 }
@@ -2176,6 +2244,43 @@ pub(crate) fn AfkView(props: &AfkViewProps) -> Html {
             }
             || ()
         });
+    }
+
+    {
+        // Any failed request parks the view in `LoadState::Error`, which also
+        // closes the websocket. Nothing else re-fetches the status, so retry
+        // here with a capped backoff until the server answers again.
+        let status = status.clone();
+        let status_retry_attempt = status_retry_attempt.clone();
+        let is_error = matches!(&*status, LoadState::Error(_));
+        use_effect_with(
+            (is_error, *status_retry_attempt),
+            move |(is_error, attempt)| {
+                let timeout = if *is_error {
+                    let attempt = *attempt;
+                    Some(Timeout::new(status_retry_delay_ms(attempt), move || {
+                        spawn_local(async move {
+                            match fetch_status().await {
+                                Ok(response) => {
+                                    status_retry_attempt.set(0);
+                                    status.set(LoadState::Ready(response));
+                                }
+                                Err(error) => {
+                                    if matches!(&*status, LoadState::Error(_)) {
+                                        status.set(LoadState::Error(error));
+                                    }
+                                    status_retry_attempt.set(attempt.saturating_add(1));
+                                }
+                            }
+                        });
+                    }))
+                } else {
+                    status_retry_attempt.set(0);
+                    None
+                };
+                move || drop(timeout)
+            },
+        );
     }
 
     {
@@ -2929,7 +3034,12 @@ pub(crate) fn AfkView(props: &AfkViewProps) -> Html {
                 let screen = screen.clone();
                 let last_error = last_error.clone();
                 spawn_local(async move {
-                    let _ = post_action("/api/afk/resume").await;
+                    // Stay on the menu if the round could not be resumed:
+                    // the board would be shown frozen with no explanation.
+                    if let Err(error) = post_action("/api/afk/resume").await {
+                        last_error.set(Some(error));
+                        return;
+                    }
                     match fetch_status().await {
                         Ok(response) => {
                             let has_session = response.session.is_some();
@@ -3180,6 +3290,7 @@ pub(crate) fn AfkView(props: &AfkViewProps) -> Html {
         let status = status.clone();
         let pre_auth_preferences = pre_auth_preferences.clone();
         let pending_advanced_preferences = pending_advanced_preferences.clone();
+        let post_generation = timer_preferences_post_generation.clone();
         Rc::new(move |next_timer_preferences: AfkTimerPreferences| {
             let LoadState::Ready(current_status) = &*status else {
                 return;
@@ -3200,12 +3311,14 @@ pub(crate) fn AfkView(props: &AfkViewProps) -> Html {
                 }
                 AfkTimerPreferencesChangePlan::ApplyOnly(next_timer_preferences) => {
                     pending_advanced_preferences.set(None);
-                    let status = status.clone();
-                    spawn_local(async move {
-                        match post_timer_preferences_status(next_timer_preferences).await {
-                            Ok(response) => status.set(LoadState::Ready(response)),
-                            Err(error) => status.set(LoadState::Error(error)),
-                        }
+                    // Show the new value now so a held stepper advances per
+                    // tick rather than per server round trip.
+                    status.set(LoadState::Ready(AfkStatusResponse {
+                        timer_preferences: next_timer_preferences,
+                        ..current_status.clone()
+                    }));
+                    schedule_setting_post(&post_generation, status.clone(), move || {
+                        post_timer_preferences_status(next_timer_preferences)
                     });
                 }
                 AfkTimerPreferencesChangePlan::ConfirmRestart(next_timer_preferences) => {
@@ -3547,6 +3660,7 @@ pub(crate) fn AfkView(props: &AfkViewProps) -> Html {
     let decrease_timeout_duration = {
         let status = status.clone();
         let pre_auth_preferences = pre_auth_preferences.clone();
+        let post_generation = timeout_duration_post_generation.clone();
         Callback::from(move |_| {
             let next_duration = match &*status {
                 LoadState::Ready(current_status) if current_status.auth.identity.is_none() => {
@@ -3571,17 +3685,21 @@ pub(crate) fn AfkView(props: &AfkViewProps) -> Html {
                 persist_afk_connect_start_draft(Some(next_preferences));
                 return;
             }
-            let status = status.clone();
-            spawn_local(async move {
-                match post_json_status(
+            if let LoadState::Ready(current_status) = &*status {
+                if current_status.timeout_duration_secs == next_duration {
+                    return;
+                }
+                status.set(LoadState::Ready(AfkStatusResponse {
+                    timeout_duration_secs: next_duration,
+                    ..current_status.clone()
+                }));
+            }
+            schedule_setting_post(&post_generation, status.clone(), move || async move {
+                post_json_status(
                     "/api/afk/timeout",
                     &serde_json::json!({ "duration_secs": next_duration }),
                 )
                 .await
-                {
-                    Ok(response) => status.set(LoadState::Ready(response)),
-                    Err(error) => status.set(LoadState::Error(error)),
-                }
             });
         })
     };
@@ -3589,6 +3707,7 @@ pub(crate) fn AfkView(props: &AfkViewProps) -> Html {
     let increase_timeout_duration = {
         let status = status.clone();
         let pre_auth_preferences = pre_auth_preferences.clone();
+        let post_generation = timeout_duration_post_generation.clone();
         Callback::from(move |_| {
             let next_duration = match &*status {
                 LoadState::Ready(current_status) if current_status.auth.identity.is_none() => {
@@ -3613,17 +3732,21 @@ pub(crate) fn AfkView(props: &AfkViewProps) -> Html {
                 persist_afk_connect_start_draft(Some(next_preferences));
                 return;
             }
-            let status = status.clone();
-            spawn_local(async move {
-                match post_json_status(
+            if let LoadState::Ready(current_status) = &*status {
+                if current_status.timeout_duration_secs == next_duration {
+                    return;
+                }
+                status.set(LoadState::Ready(AfkStatusResponse {
+                    timeout_duration_secs: next_duration,
+                    ..current_status.clone()
+                }));
+            }
+            schedule_setting_post(&post_generation, status.clone(), move || async move {
+                post_json_status(
                     "/api/afk/timeout",
                     &serde_json::json!({ "duration_secs": next_duration }),
                 )
                 .await
-                {
-                    Ok(response) => status.set(LoadState::Ready(response)),
-                    Err(error) => status.set(LoadState::Error(error)),
-                }
             });
         })
     };
@@ -3715,8 +3838,13 @@ pub(crate) fn AfkView(props: &AfkViewProps) -> Html {
                 menu_page.set(AfkMenuPage::Root);
                 let status = status.clone();
                 let screen = screen.clone();
+                let last_error = last_error.clone();
                 spawn_local(async move {
-                    let _ = post_action("/api/afk/pause").await;
+                    // Do not open the menu on a round that is still running.
+                    if let Err(error) = post_action("/api/afk/pause").await {
+                        last_error.set(Some(error));
+                        return;
+                    }
                     match fetch_status().await {
                         Ok(response) => {
                             status.set(LoadState::Ready(response));
@@ -3854,6 +3982,7 @@ pub(crate) fn AfkView(props: &AfkViewProps) -> Html {
                     <>
                         {menu_section_gap()}
                         {menu_copy_row(error.clone())}
+                        {menu_copy_row("Retrying…")}
                     </>
                 },
                 LoadState::Ready(status) => {
@@ -4249,7 +4378,7 @@ pub(crate) fn AfkView(props: &AfkViewProps) -> Html {
                             } else if matches!(&*status, LoadState::Ready(_)) {
                                 html! { <div class="afk-board-note">{"Returning to menu..."}</div> }
                             } else {
-                                Html::default()
+                                html! { <div class="afk-board-note">{"Connection problem, retrying..."}</div> }
                             }
                         }
                         {
